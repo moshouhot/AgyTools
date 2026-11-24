@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Console subsystem keeps stdout/stdin capture working for AI CLI & Antigravity Stop Hooks;
+         EntryPoint hides any OS-allocated console when launched in GUI mode. -->
+    <OutputType>Exe</OutputType>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>Assets/agy.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>AgyTools</AssemblyName>
+    <RootNamespace>AgyTools.Desktop</RootNamespace>
+    <StartupObject>AgyTools.Desktop.EntryPoint</StartupObject>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets/agy.ico" />
+    <ProjectReference Include="../AgyTools.Core/AgyTools.Core.csproj" />
+    <ProjectReference Include="../AgyTools.Cli/AgyTools.Cli.csproj" />
+  </ItemGroup>
+</Project>

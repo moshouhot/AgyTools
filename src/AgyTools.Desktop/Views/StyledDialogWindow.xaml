@@ -1,0 +1,41 @@
+<Window x:Class="AgyTools.Desktop.Views.StyledDialogWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Width="460"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        MinHeight="155">
+  <Border Margin="14" Background="White" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="10">
+    <Border.Effect>
+      <DropShadowEffect BlurRadius="18" ShadowDepth="2" Opacity="0.18" />
+    </Border.Effect>
+    <Grid Margin="20,16,20,18">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+      <Grid MouseLeftButtonDown="Header_OnMouseLeftButtonDown" Background="Transparent">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <Border x:Name="IconBadge" Width="30" Height="30" CornerRadius="8" Background="#2563EB" VerticalAlignment="Center">
+          <TextBlock x:Name="IconGlyph" Text="i" FontSize="15" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Border>
+        <TextBlock x:Name="TitleText" Grid.Column="1" Margin="12,0,0,0" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="提示" />
+        <Button Grid.Column="2" Style="{StaticResource QuietButton}" Content="✕" MinHeight="28" MinWidth="28" Padding="6,2" Margin="8,-4,0,0" VerticalAlignment="Top" Click="Close_OnClick" />
+      </Grid>
+      <TextBlock x:Name="MessageText" Grid.Row="1" Margin="42,12,0,0" FontSize="13" LineHeight="20" Foreground="{StaticResource UiTextBrush}" TextWrapping="Wrap" MaxWidth="372" HorizontalAlignment="Left" />
+      <TextBox x:Name="InputBox" Grid.Row="2" Margin="42,12,0,0" Padding="10,7" FontSize="13" BorderBrush="#D0D5DD" Visibility="Collapsed" />
+      <StackPanel x:Name="ButtonsPanel" Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0" />
+    </Grid>
+  </Border>
+</Window>

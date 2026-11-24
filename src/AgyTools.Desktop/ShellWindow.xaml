@@ -1,0 +1,78 @@
+<Window x:Class="AgyTools.Desktop.ShellWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AGY 工具箱"
+        Width="1160"
+        Height="740"
+        MinWidth="960"
+        MinHeight="620"
+        Background="#F5F7FB"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontSize="13"
+        Icon="pack://application:,,,/AgyTools;component/Assets/agy.ico"
+        WindowStartupLocation="CenterScreen"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+  <Grid Background="#F5F7FB">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="178" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+
+    <!-- Crisp White Sidebar (CodexTools style) -->
+    <Border Background="White" BorderBrush="#E4E7EC" BorderThickness="0,0,1,0">
+      <Grid Margin="14,22,14,16">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <StackPanel Margin="10,0,0,26">
+          <TextBlock Text="AGY 工具箱" FontSize="19" FontWeight="SemiBold" Foreground="#172033" />
+          <TextBlock Text="账户 · 更新 · 通知" Foreground="#667085" FontSize="11" Margin="0,6,0,0" />
+        </StackPanel>
+        <StackPanel Grid.Row="1">
+          <RadioButton x:Name="AccountsNav" GroupName="Navigation" Tag="accounts" Style="{StaticResource NavigationButton}" Checked="Navigation_OnChecked">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE77B;" FontFamily="Segoe MDL2 Assets" Margin="0,0,12,0" VerticalAlignment="Center" />
+              <TextBlock Text="账户管理" VerticalAlignment="Center" />
+            </StackPanel>
+          </RadioButton>
+          <RadioButton x:Name="UpdatesNav" GroupName="Navigation" Tag="updates" Style="{StaticResource NavigationButton}" Checked="Navigation_OnChecked">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE895;" FontFamily="Segoe MDL2 Assets" Margin="0,0,12,0" VerticalAlignment="Center" />
+              <TextBlock Text="版本更新" VerticalAlignment="Center" />
+            </StackPanel>
+          </RadioButton>
+          <RadioButton x:Name="TelegramNav" GroupName="Navigation" Tag="telegram" Style="{StaticResource NavigationButton}" Checked="Navigation_OnChecked">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE715;" FontFamily="Segoe MDL2 Assets" Margin="0,0,12,0" VerticalAlignment="Center" />
+              <TextBlock Text="Telegram" VerticalAlignment="Center" />
+            </StackPanel>
+          </RadioButton>
+        </StackPanel>
+        <StackPanel Grid.Row="2">
+          <RadioButton x:Name="SettingsNav" GroupName="Navigation" Tag="settings" Style="{StaticResource NavigationButton}" Checked="Navigation_OnChecked">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" Margin="0,0,12,0" VerticalAlignment="Center" />
+              <TextBlock Text="设置" VerticalAlignment="Center" />
+            </StackPanel>
+          </RadioButton>
+          <TextBlock x:Name="VersionLabel" Text="v1.0.0 · 本机工具" Foreground="#98A2B3" FontSize="11" Margin="14,10,0,0" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Main Content + Bottom Status Bar -->
+    <Grid Grid.Column="1">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="*" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+      <Grid x:Name="PagesHost" />
+      <Border Grid.Row="1" BorderBrush="#E4E7EC" BorderThickness="0,1,0,0" Background="White" Padding="20,9">
+        <TextBlock x:Name="HostStatus" Text="已就绪" Foreground="#667085" TextWrapping="Wrap" FontSize="11" />
+      </Border>
+    </Grid>
+  </Grid>
+</Window>

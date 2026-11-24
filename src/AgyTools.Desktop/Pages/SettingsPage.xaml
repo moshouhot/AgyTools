@@ -1,0 +1,49 @@
+<UserControl x:Class="AgyTools.Desktop.Pages.SettingsPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="24,18" MaxWidth="820" HorizontalAlignment="Left">
+      <TextBlock Text="设置" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" Margin="0,0,0,14" />
+
+      <Border Padding="18" Margin="0,0,0,14" Background="White" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="8">
+        <StackPanel>
+          <TextBlock Text="程序" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" />
+          <CheckBox x:Name="StartupCheck" Margin="0,10,0,0" FontSize="13" Content="开机自启（后台启动到托盘）" Click="StartupCheck_OnClick" />
+          <CheckBox x:Name="TrayCheck" Margin="0,8,0,0" FontSize="13" Content="关闭主窗口时最小化到托盘" Click="SavePrefs_OnClick" />
+          <CheckBox x:Name="AlertsCheck" Margin="0,8,0,0" FontSize="13" Content="账号额度归零（0%）或恢复时弹出托盘提示" Click="SavePrefs_OnClick" />
+        </StackPanel>
+      </Border>
+
+      <Border Padding="18" Margin="0,0,0,14" Background="White" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="8">
+        <StackPanel>
+          <TextBlock Text="刷新与排序" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" />
+          <CheckBox x:Name="AutoRefreshCheck" Margin="0,10,0,0" FontSize="13" Content="窗口可见时自动更新过期额度" Click="SavePrefs_OnClick" />
+          <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+            <TextBlock Text="缓存有效与刷新周期（分钟，2–60）：" FontSize="13" VerticalAlignment="Center" />
+            <TextBox x:Name="RefreshMinutesBox" Width="64" Padding="8,4" Margin="8,0,8,0" FontSize="13" BorderBrush="#D0D5DD" />
+            <Button Style="{StaticResource CommonButton}" Content="应用" Padding="12,4" MinHeight="30" Click="ApplyMinutes_OnClick" />
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+            <TextBlock Text="账号卡片排序：" FontSize="13" VerticalAlignment="Center" />
+            <RadioButton x:Name="OrderFixedRadio" GroupName="CardOrder" Content="固定顺序（切号不跳动）" Margin="10,0,16,0" FontSize="13" VerticalAlignment="Center" Click="SavePrefs_OnClick" />
+            <RadioButton x:Name="OrderCurrentRadio" GroupName="CardOrder" Content="当前默认置顶" FontSize="13" VerticalAlignment="Center" Click="SavePrefs_OnClick" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <Border Padding="18" Background="White" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="8">
+        <StackPanel>
+          <TextBlock Text="数据与日志" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" />
+          <TextBlock x:Name="DataDirText" Margin="0,10,0,0" FontSize="12" Foreground="{StaticResource UiMutedBrush}" TextWrapping="Wrap" />
+          <TextBlock x:Name="LogsDirText" Margin="0,4,0,0" FontSize="12" Foreground="{StaticResource UiMutedBrush}" TextWrapping="Wrap" />
+          <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+            <Button Style="{StaticResource CommonButton}" Content="打开数据目录" Click="OpenData_OnClick" />
+            <Button Style="{StaticResource CommonButton}" Content="打开日志目录" Click="OpenLogs_OnClick" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

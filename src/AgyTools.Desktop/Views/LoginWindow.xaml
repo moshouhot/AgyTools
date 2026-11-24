@@ -1,0 +1,67 @@
+<Window x:Class="AgyTools.Desktop.Views.LoginWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="登录新账号"
+        Icon="pack://application:,,,/AgyTools;component/Assets/agy.ico"
+        Width="610"
+        Height="530"
+        MinWidth="540"
+        MinHeight="460"
+        ResizeMode="NoResize"
+        Background="#F5F7FB"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Loaded="Window_OnLoaded"
+        Closing="Window_OnClosing">
+  <Grid Margin="24">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <TextBlock x:Name="HeaderTitle" Text="登录 Google 账号" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" />
+    <TextBlock x:Name="HeaderSubtitle" Grid.Row="1" Margin="0,6,0,0" Foreground="{StaticResource UiMutedBrush}" FontSize="13" TextWrapping="Wrap"
+               Text="在隔离临时环境中完成官方授权，不会退出或替换当前默认账号。" />
+
+    <Border Grid.Row="2" Margin="0,16,0,16" Padding="18" Background="White" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="8">
+      <StackPanel>
+        <TextBlock x:Name="StatusText" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" Text="正在准备官方登录链接…" TextWrapping="Wrap" />
+        <TextBlock x:Name="HintText" Margin="0,8,0,0" Foreground="{StaticResource UiMutedBrush}" FontSize="13" TextWrapping="Wrap"
+                   Text="完成后将浏览器中的授权码或完整回调地址粘贴到下方。" />
+
+        <Border x:Name="UrlPanel" Margin="0,14,0,0" Padding="10" Background="#F8FAFC" BorderBrush="#E4E7EC" BorderThickness="1" CornerRadius="6" Visibility="Collapsed">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <TextBox x:Name="UrlBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="#1D4ED8" FontSize="12" TextWrapping="NoWrap" />
+            <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,8,0,0">
+              <Button x:Name="OpenUrlButton" Style="{StaticResource PrimaryButton}" Content="打开登录页" Click="OpenUrl_OnClick" />
+              <Button x:Name="CopyUrlButton" Style="{StaticResource CommonButton}" Content="复制链接" Click="CopyUrl_OnClick" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <StackPanel x:Name="CodePanel" Margin="0,16,0,0" Visibility="Collapsed">
+          <Grid>
+            <TextBlock Text="授权码或授权完成后的完整地址" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" VerticalAlignment="Center" />
+            <CheckBox x:Name="ShowCodeCheck" Content="显示内容" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource UiMutedBrush}" Checked="ToggleMask_OnChanged" Unchecked="ToggleMask_OnChanged" />
+          </Grid>
+          <PasswordBox x:Name="SecretCodeBox" Margin="0,6,0,0" Padding="10,7" FontSize="13" BorderBrush="#D0D5DD" KeyDown="CodeBox_OnKeyDown" />
+          <TextBox x:Name="PlainCodeBox" Margin="0,6,0,0" Padding="10,7" FontSize="13" BorderBrush="#D0D5DD" Visibility="Collapsed" KeyDown="CodeBox_OnKeyDown" />
+        </StackPanel>
+      </StackPanel>
+    </Border>
+
+    <Grid Grid.Row="3">
+      <Button x:Name="PasteSubmitButton" Style="{StaticResource CommonButton}" Content="粘贴并提交" HorizontalAlignment="Left" Visibility="Collapsed" Click="PasteSubmit_OnClick" />
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="SubmitButton" Style="{StaticResource PrimaryButton}" Content="确认授权并添加" Visibility="Collapsed" Click="Submit_OnClick" />
+        <Button x:Name="CancelButton" Style="{StaticResource CommonButton}" Content="取消" IsCancel="True" Margin="0" Click="Cancel_OnClick" />
+      </StackPanel>
+    </Grid>
+  </Grid>
+</Window>
