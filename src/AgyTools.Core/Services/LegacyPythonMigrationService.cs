@@ -8,12 +8,14 @@ namespace AgyTools.Core.Services;
 
 public sealed record LegacyMigrationResult(
     bool Migrated,
+    bool Completed,
     string? SourceDirectory,
     int AccountsAdded,
     int SnapshotsImported,
     int ProfilesAdded,
     int PreviousProfilesAdded,
     int ProfilesSkipped,
+    int ProfilesFailed,
     int BindingsAdded,
     int SettingsMigrated,
     bool TelegramCredentialsCopied,
@@ -21,7 +23,7 @@ public sealed record LegacyMigrationResult(
 
 /// <summary>
 /// Zero-dependency, non-destructive one-time & repeatable migrator from Python v1.0.0
-/// (`prototype.sqlite3` + `logins/*.json` + `telegram/credentials.json` + `verified-versions.json`)
+/// (`prototype.sqlite3` + `logins/*.json` + `agy-path.txt` + `telegram/credentials.json` + `verified-versions.json`)
 /// into the C# JSON store. Uses Windows built-in `winsqlite3.dll` on a temp snapshot copy so the
 /// legacy database is never modified or locked.
 /// </summary>
@@ -56,10 +58,15 @@ public static class LegacyPythonMigrationService
     {
         var paths = store.Paths;
         // Case 1: Caller pointed --state-dir directly at a legacy Python state directory containing prototype.sqlite3.
+        // Retries automatically if a previous run had incomplete profile migration (LegacyPythonMigrated == false).
         var inPlaceDb = Path.Combine(paths.RootDirectory, "prototype.sqlite3");
-        if (!File.Exists(paths.StateFile) && File.Exists(inPlaceDb))
+        if (File.Exists(inPlaceDb))
         {
-            return MigrateFromDirectory(paths.RootDirectory, store, profiles, logger, markDefaultMigrated: true);
+            var alreadyDone = File.Exists(paths.StateFile) && store.ReadSnapshot().Preferences.LegacyPythonMigrated;
+            if (!alreadyDone)
+            {
+                return MigrateFromDirectory(paths.RootDirectory, store, profiles, logger, markDefaultMigrated: true);
+            }
         }
 
         // Case 2: Default C# store upgrading from default Python %LOCALAPPDATA%\AgyTools\live.
@@ -72,7 +79,7 @@ public static class LegacyPythonMigrationService
             }
         }
 
-        return new LegacyMigrationResult(false, null, 0, 0, 0, 0, 0, 0, 0, false, "No legacy Python database migration needed.");
+        return new LegacyMigrationResult(false, true, null, 0, 0, 0, 0, 0, 0, 0, 0, false, "No legacy Python database migration needed.");
     }
 
     public static LegacyMigrationResult MigrateFromDirectory(
@@ -170,14 +177,44 @@ public static class LegacyPythonMigrationService
                 _ = sqlite3_close(db);
             }
 
+            // Read Python's manually selected agy.exe path from agy-path.txt (prototype/live.py:32-51)
+            string? legacyCliPath = null;
+            var agyPathFile = Path.Combine(srcDir, "agy-path.txt");
+            if (File.Exists(agyPathFile))
+            {
+                try
+                {
+                    var rawPath = File.ReadAllText(agyPathFile, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrWhiteSpace(rawPath) && Path.IsPathRooted(rawPath) &&
+                        Path.GetFileName(rawPath).Equals("agy.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        legacyCliPath = rawPath;
+                    }
+                }
+                catch { }
+            }
+            if (string.IsNullOrWhiteSpace(legacyCliPath) &&
+                metadata.TryGetValue("setting:cli_path", out var metaCli) &&
+                !string.IsNullOrWhiteSpace(metaCli))
+            {
+                legacyCliPath = metaCli.Trim();
+            }
+
             var accountsAdded = 0;
             var snapshotsImported = 0;
             var bindingsAdded = 0;
             var settingsMigrated = 0;
+            var removedEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var skipAutoEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             store.Mutate(doc =>
             {
-                var isFreshStore = doc.Accounts.Count == 0 && doc.Profiles.Count == 0 && doc.Bindings.Count == 0;
+                // Preserve explicitly removed accounts so repeated migration NEVER resurrects them!
+                foreach (var r in doc.RemovedEmails) removedEmails.Add(r);
+                foreach (var s in doc.SkipAutoEmails) skipAutoEmails.Add(s);
+
+                var isFreshStore = doc.Accounts.Count == 0 && doc.Profiles.Count == 0 &&
+                                   doc.Bindings.Count == 0 && doc.RemovedEmails.Count == 0;
                 var existingEmails = doc.Accounts.Select(a => a.Email).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
                 for (var i = 0; i < accounts.Count; i++)
@@ -185,6 +222,10 @@ public static class LegacyPythonMigrationService
                     var (rawEmail, rawAlias, snapJson, firstSeen) = accounts[i];
                     string email;
                     try { email = Validation.NormalizeEmail(rawEmail); } catch { continue; }
+
+                    // Respect user's explicit removal in the C# store
+                    if (doc.RemovedEmails.Contains(email)) continue;
+
                     var alias = string.IsNullOrWhiteSpace(rawAlias) ? Validation.DefaultAliasForEmail(email) : rawAlias.Trim();
                     if (existingEmails.Add(email))
                     {
@@ -196,7 +237,6 @@ public static class LegacyPythonMigrationService
                                 ? DateTimeOffset.UtcNow.AddTicks(i).ToString("O")
                                 : firstSeen,
                         });
-                        doc.RemovedEmails.Remove(email);
                         accountsAdded++;
                     }
                     if (!string.IsNullOrWhiteSpace(snapJson))
@@ -235,15 +275,19 @@ public static class LegacyPythonMigrationService
                     try
                     {
                         var rec = JsonSerializer.Deserialize<DefaultObservationRecord>(lastDefJson, AtomicFiles.JsonIndented);
-                        if (rec is not null && !string.IsNullOrWhiteSpace(rec.Email) &&
-                            (doc.LastDefaultObservation is null ||
-                             string.CompareOrdinal(rec.CapturedAt, doc.LastDefaultObservation.CapturedAt) > 0))
+                        if (rec is not null && !string.IsNullOrWhiteSpace(rec.Email))
                         {
-                            doc.LastDefaultObservation = new DefaultObservationRecord
+                            var normDef = Validation.NormalizeEmail(rec.Email);
+                            if (!doc.RemovedEmails.Contains(normDef) &&
+                                (doc.LastDefaultObservation is null ||
+                                 string.CompareOrdinal(rec.CapturedAt, doc.LastDefaultObservation.CapturedAt) > 0))
                             {
-                                Email = Validation.NormalizeEmail(rec.Email),
-                                CapturedAt = rec.CapturedAt,
-                            };
+                                doc.LastDefaultObservation = new DefaultObservationRecord
+                                {
+                                    Email = normDef,
+                                    CapturedAt = rec.CapturedAt,
+                                };
+                            }
                         }
                     }
                     catch { }
@@ -251,7 +295,16 @@ public static class LegacyPythonMigrationService
 
                 if (metadata.TryGetValue("profiles:intended", out var intended) && string.IsNullOrWhiteSpace(doc.Preferences.IntendedEmail))
                 {
-                    try { doc.Preferences.IntendedEmail = Validation.NormalizeEmail(intended); settingsMigrated++; } catch { }
+                    try
+                    {
+                        var normInt = Validation.NormalizeEmail(intended);
+                        if (!doc.RemovedEmails.Contains(normInt))
+                        {
+                            doc.Preferences.IntendedEmail = normInt;
+                            settingsMigrated++;
+                        }
+                    }
+                    catch { }
                 }
                 if (metadata.TryGetValue("setting:last_query_finished", out var lqf) &&
                     double.TryParse(lqf, System.Globalization.CultureInfo.InvariantCulture, out var epoch) &&
@@ -263,6 +316,11 @@ public static class LegacyPythonMigrationService
                     string.IsNullOrWhiteSpace(doc.Preferences.TelegramLastWorkspace) && !string.IsNullOrWhiteSpace(ws))
                 {
                     doc.Preferences.TelegramLastWorkspace = ws;
+                    settingsMigrated++;
+                }
+                if (!string.IsNullOrWhiteSpace(legacyCliPath) && string.IsNullOrWhiteSpace(doc.Preferences.SelectedCliPath))
+                {
+                    doc.Preferences.SelectedCliPath = legacyCliPath;
                     settingsMigrated++;
                 }
 
@@ -298,17 +356,6 @@ public static class LegacyPythonMigrationService
                         doc.Preferences.TelegramEnabled = te == "on";
                         settingsMigrated++;
                     }
-                    if (metadata.TryGetValue("setting:cli_path", out var cliPath) && !string.IsNullOrWhiteSpace(cliPath))
-                    {
-                        doc.Preferences.SelectedCliPath = cliPath;
-                        settingsMigrated++;
-                    }
-                }
-
-                if (markDefaultMigrated)
-                {
-                    doc.Preferences.LegacyPythonMigrated = true;
-                    doc.Preferences.LegacyPythonMigrationSource = srcDir;
                 }
             });
 
@@ -339,36 +386,51 @@ public static class LegacyPythonMigrationService
                 catch { }
             }
 
-            // Migrate managed login profiles (both active AND previous) as raw plaintext JSON
+            // Migrate managed login profiles (both active AND previous) as raw plaintext JSON.
+            // Track transient/unreadable failures separately from intentional skips so LegacyPythonMigrated
+            // is ONLY marked true once all eligible profiles actually migrate!
             var legacyLoginsDir = Path.Combine(srcDir, "logins");
             var profilesAdded = 0;
             var prevProfilesAdded = 0;
             var profilesSkipped = 0;
+            var profilesFailed = 0;
             var existingProfs = profiles.ListProfilesWithPreviousFlag();
             foreach (var (rawEmail, activeIdent, prevIdent) in legacyProfiles)
             {
                 string email;
                 try { email = Validation.NormalizeEmail(rawEmail); } catch { profilesSkipped++; continue; }
+
+                // Never resurrect an account/profile the user explicitly removed in C#
+                if (removedEmails.Contains(email) || skipAutoEmails.Contains(email))
+                {
+                    profilesSkipped++;
+                    continue;
+                }
                 if (existingProfs.ContainsKey(email))
                 {
                     profilesSkipped++;
                     continue;
                 }
+
                 var activePath = Path.Combine(legacyLoginsDir, activeIdent + ".json");
                 if (!File.Exists(activePath))
                 {
-                    profilesSkipped++;
+                    profilesFailed++;
+                    logger?.Warn($"legacy active profile missing for {email}: {activeIdent}.json");
                     continue;
                 }
+
                 try
                 {
                     var activePayload = ProfileService.ReadExternalProfileFile(activePath);
                     if (!activePayload.Email.Equals(email, StringComparison.OrdinalIgnoreCase))
                     {
-                        profilesSkipped++;
+                        profilesFailed++;
                         continue;
                     }
+
                     LoginProfilePayload? prevPayload = null;
+                    var prevReadFailed = false;
                     if (!string.IsNullOrWhiteSpace(prevIdent))
                     {
                         var prevPath = Path.Combine(legacyLoginsDir, prevIdent + ".json");
@@ -379,23 +441,36 @@ public static class LegacyPythonMigrationService
                                 var candidate = ProfileService.ReadExternalProfileFile(prevPath);
                                 if (candidate.Email.Equals(email, StringComparison.OrdinalIgnoreCase))
                                     prevPayload = candidate;
+                                else
+                                    prevReadFailed = true;
                             }
-                            catch { }
+                            catch (Exception ex)
+                            {
+                                prevReadFailed = true;
+                                logger?.Warn($"legacy previous profile unreadable for {email}: {ex.Message}");
+                            }
+                        }
+                        else
+                        {
+                            prevReadFailed = true;
                         }
                     }
 
                     var (addedActive, addedPrev) = profiles.ImportLegacyProfilePair(email, prevPayload, activePayload);
                     if (addedActive) profilesAdded++;
                     if (addedPrev) prevProfilesAdded++;
+                    if (prevReadFailed) profilesFailed++;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    profilesSkipped++;
+                    profilesFailed++;
+                    logger?.Warn($"legacy profile migration failed for {email}: {ex.Message}");
                 }
             }
 
             // Copy Telegram DPAPI credentials if present in legacy dir and absent in C# store
             var tgCopied = false;
+            var tgCopyFailed = false;
             var legacyTgCreds = Path.Combine(srcDir, "telegram", "credentials.json");
             var targetTgCreds = Path.Combine(store.Paths.TelegramDirectory, "credentials.json");
             if (File.Exists(legacyTgCreds) && !File.Exists(targetTgCreds) &&
@@ -407,14 +482,31 @@ public static class LegacyPythonMigrationService
                     File.Copy(legacyTgCreds, targetTgCreds, overwrite: false);
                     tgCopied = true;
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    tgCopyFailed = true;
+                    logger?.Warn($"legacy telegram credentials copy failed: {ex.Message}");
+                }
             }
 
-            var msg = $"Migrated from legacy Python store: {accountsAdded} accounts, {profilesAdded} active profiles, {prevProfilesAdded} previous profiles, {bindingsAdded} bindings, {settingsMigrated} settings.";
+            // Only mark migration completed when NO eligible login profiles or credential copies failed!
+            var completed = profilesFailed == 0 && !tgCopyFailed;
+            if (markDefaultMigrated && completed)
+            {
+                store.Mutate(doc =>
+                {
+                    doc.Preferences.LegacyPythonMigrated = true;
+                    doc.Preferences.LegacyPythonMigrationSource = srcDir;
+                });
+            }
+
+            var msg = completed
+                ? $"Migrated from legacy Python store: {accountsAdded} accounts, {profilesAdded} active profiles, {prevProfilesAdded} previous profiles, {bindingsAdded} bindings, {settingsMigrated} settings."
+                : $"Partially migrated from legacy Python store ({profilesFailed} profile(s) unreadable/locked); will retry automatically once accessible.";
             logger?.Info(msg);
             return new LegacyMigrationResult(
-                true, srcDir, accountsAdded, snapshotsImported, profilesAdded, prevProfilesAdded,
-                profilesSkipped, bindingsAdded, settingsMigrated, tgCopied, msg);
+                true, completed, srcDir, accountsAdded, snapshotsImported, profilesAdded, prevProfilesAdded,
+                profilesSkipped, profilesFailed, bindingsAdded, settingsMigrated, tgCopied, msg);
         }
         finally
         {

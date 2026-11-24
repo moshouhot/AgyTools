@@ -419,35 +419,78 @@ public sealed partial class ProfileService
             }
         }
 
-        // Delete managed login files honestly BEFORE removing index entries so any IO/permission error is surfaced.
-        var deletedCount = 0;
+        // Transactional staged removal: rename files inside logins/ first so any lock/permission failure
+        // rolls back every already-staged file and leaves the account + active login 100% intact.
+        var staged = new List<(string OriginalPath, string StagedPath)>();
+        void RollbackStaged()
+        {
+            for (var i = staged.Count - 1; i >= 0; i--)
+            {
+                var (orig, tmp) = staged[i];
+                try
+                {
+                    if (File.Exists(tmp) && !File.Exists(orig))
+                        File.Move(tmp, orig);
+                }
+                catch { }
+            }
+        }
+
         foreach (var path in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!File.Exists(path)) continue;
+            var stagedPath = Path.Combine(
+                Path.GetDirectoryName(path)!,
+                $".deleting-{Guid.NewGuid():N}-{Path.GetFileName(path)}.tmp");
             try
             {
-                File.Delete(path);
-                deletedCount++;
+                File.Move(path, stagedPath);
+                staged.Add((path, stagedPath));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                RollbackStaged();
                 throw new DomainException("profile_io", $"Could not delete managed login file '{Path.GetFileName(path)}': {ex.Message}", ex);
             }
         }
 
-        var (accRemoved, profRemoved) = _store.Mutate(doc =>
+        (bool AccRemoved, bool ProfRemoved) removed;
+        try
         {
-            var idx = doc.Accounts.FindIndex(a => a.Email.Equals(key, StringComparison.OrdinalIgnoreCase));
-            var aRem = idx >= 0;
-            if (aRem) doc.Accounts.RemoveAt(idx);
-            doc.RemovedEmails.Add(key);
-            var pRem = doc.Profiles.Remove(key);
-            doc.SkipAutoEmails.Add(key);
-            return (aRem, pRem);
-        });
+            removed = _store.Mutate(doc =>
+            {
+                var idx = doc.Accounts.FindIndex(a => a.Email.Equals(key, StringComparison.OrdinalIgnoreCase));
+                var aRem = idx >= 0;
+                if (aRem) doc.Accounts.RemoveAt(idx);
+                doc.RemovedEmails.Add(key);
+                var pRem = doc.Profiles.Remove(key);
+                doc.SkipAutoEmails.Add(key);
+                return (aRem, pRem);
+            });
+        }
+        catch
+        {
+            RollbackStaged();
+            throw;
+        }
 
-        _logger.Info($"removed account {key}: account={accRemoved}, profile={profRemoved}, files_deleted={deletedCount}");
-        return new AccountRemovalResult(key, accRemoved, profRemoved, deletedCount);
+        // State committed cleanly; now permanently delete the staged temp files.
+        var deletedCount = 0;
+        foreach (var (_, stagedPath) in staged)
+        {
+            try
+            {
+                if (File.Exists(stagedPath)) File.Delete(stagedPath);
+                deletedCount++;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"staged login cleanup deferred: {ex.Message}");
+            }
+        }
+
+        _logger.Info($"removed account {key}: account={removed.AccRemoved}, profile={removed.ProfRemoved}, files_deleted={deletedCount}");
+        return new AccountRemovalResult(key, removed.AccRemoved, removed.ProfRemoved, deletedCount);
     }
 
     public void ForgetProfile(string email)
