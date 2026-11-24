@@ -7,6 +7,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using AgyTools.Core.Models;
 using AgyTools.Core.Services;
+using AgyTools.Desktop.Views;
 
 namespace AgyTools.Desktop;
 
@@ -97,6 +98,32 @@ public static class ShellSmoke
                     throw new InvalidOperationException($"Navigation failed: {page}");
                 foreach (var scale in new[] { 1.0, 1.5 })
                     Capture(window, Path.Combine(output, $"{page}-{scale:0.0}.png"), scale);
+            }
+
+            // Render SwitchProcessWarningWindow with synthetic running agy.exe + T3 Code to verify layout & bindings.
+            var warnSnap = new SwitchProcessSnapshot(
+                AgyProcesses:
+                [
+                    new RunningAgyProcessInfo(47432, "agy.exe", @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe", DateTimeOffset.Now.AddHours(-20), false),
+                    new RunningAgyProcessInfo(20252, "agy.exe", @"C:\Users\Demo\.t3\tools\antigravity-acp\agy.exe", DateTimeOffset.Now.AddMinutes(-12), true),
+                ],
+                T3CodeInstances:
+                [
+                    new RunningT3CodeInfo(71472, "T3 Code (Nightly)", @"C:\Users\Demo\AppData\Local\Programs\t3code\T3 Code (Nightly).exe", DateTimeOffset.Now.AddMinutes(-15), [71472, 8572]),
+                ],
+                T3CodeRelatedPids: [71472, 8572, 20252]);
+            var warnDlg = new SwitchProcessWarningWindow("studio@example.test", warnSnap, () => warnSnap) { Owner = window };
+            try
+            {
+                warnDlg.Show();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                warnDlg.UpdateLayout();
+                foreach (var scale in new[] { 1.0, 1.5 })
+                    Capture(warnDlg, Path.Combine(output, $"switch-warning-{scale:0.0}.png"), scale);
+            }
+            finally
+            {
+                warnDlg.Close();
             }
 
             using (var inst = new HostSingleInstance(Path.Combine(root, "mutex-check")))

@@ -92,6 +92,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private readonly QueryInterval _interval;
     private readonly SafeLogger _logger;
     private readonly QuotaAlertTracker _alerts;
+    private readonly ProcessRuntimeService _processRuntime;
     private readonly Action<string> _setHostStatus;
     private readonly Action<string, string, bool> _showToast;
     private readonly Func<Window?> _ownerWindow;
@@ -108,6 +109,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private bool _batchActive;
     private bool _refreshActive;
     private bool _preempting;
+    private bool _confirmingSwitch;
     private Task? _refreshTask;
     private string? _activeRefreshingEmail;
     private bool _waitingGap;
@@ -118,13 +120,13 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private DateTimeOffset _nextAutoDue = DateTimeOffset.MaxValue;
 
     public bool IsBusy => _busy;
-    private bool CanStartUserAction => (!_busy || _refreshActive) && !_preempting;
+    private bool CanStartUserAction => (!_busy || _refreshActive) && !_preempting && !_confirmingSwitch;
 
     public AccountsPage(
         StateStore store, IAgyCliService cli, ProfileService profiles, TransferService transfer,
         QueryInterval interval, SafeLogger logger, QuotaAlertTracker alerts,
         Action<string> setHostStatus, Action<string, string, bool> showToast,
-        Func<Window?> ownerWindow, bool smoke = false)
+        Func<Window?> ownerWindow, bool smoke = false, ProcessRuntimeService? processRuntime = null)
     {
         InitializeComponent();
         _store = store;
@@ -134,6 +136,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         _interval = interval;
         _logger = logger;
         _alerts = alerts;
+        _processRuntime = processRuntime ?? new ProcessRuntimeService(logger);
         _setHostStatus = setHostStatus;
         _showToast = showToast;
         _ownerWindow = ownerWindow;
@@ -1004,10 +1007,49 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             OpenLoginDialog(expectedEmail: email);
             return;
         }
-        await SwitchToAccountAsync(email);
+
+        SwitchProcessSnapshot? processSnapshot = null;
+        var restartT3Code = false;
+        _confirmingSwitch = true;
+        RenderView();
+        try
+        {
+            processSnapshot = _smoke
+                ? SwitchProcessSnapshot.Empty
+                : await Task.Run(() => _processRuntime.Inspect());
+
+            if (processSnapshot.HasRunningAgy)
+            {
+                var dlg = new SwitchProcessWarningWindow(email, processSnapshot, () => _processRuntime.Inspect());
+                var owner = _ownerWindow();
+                if (owner is not null && owner.IsLoaded && owner.IsVisible)
+                    dlg.Owner = owner;
+                else
+                    dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                dlg.ShowDialog();
+
+                if (dlg.Choice == SwitchProcessChoice.Cancel)
+                {
+                    _setHostStatus("已取消切换账号。");
+                    return;
+                }
+                restartT3Code = dlg.Choice == SwitchProcessChoice.SwitchAndRestartT3Code;
+                processSnapshot = dlg.LatestSnapshot;
+            }
+        }
+        finally
+        {
+            _confirmingSwitch = false;
+            RenderView();
+        }
+
+        await SwitchToAccountAsync(email, restartT3Code, processSnapshot);
     }
 
-    private async Task SwitchToAccountAsync(string targetEmail)
+    private async Task SwitchToAccountAsync(
+        string targetEmail,
+        bool restartT3Code = false,
+        SwitchProcessSnapshot? processSnapshot = null)
     {
         // Direct one-click switch (matching CodexTools; crash-safe recovery & source preservation run automatically)
         var source = _defaultObservation?.Email ?? _store.ReadSnapshot().LastDefaultObservation?.Email;
@@ -1021,8 +1063,40 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             var obs = await _profiles.SwitchAsync(targetEmail, source, cliPath);
             _defaultObservation = obs;
             _backgroundError = obs.QuotaReady ? null : obs.QuotaError;
-            _setHostStatus($"已切换到 {targetEmail}。" + (obs.QuotaReady ? "额度已更新。" : ""));
             if (obs.QuotaReady) CheckQuotaAlerts(obs.Email, obs.Snapshot);
+
+            if (restartT3Code)
+            {
+                _setHostStatus($"已切换到 {targetEmail}，正在强制重启 T3 Code…");
+                try
+                {
+                    var restart = await _processRuntime.ForceRestartT3CodeAsync(processSnapshot);
+                    var standaloneNote = (processSnapshot?.StandaloneAgyCount ?? 0) > 0
+                        ? $"（另有 {processSnapshot!.StandaloneAgyCount} 个独立 agy 终端仍在运行）"
+                        : "";
+                    _setHostStatus($"已切换到 {targetEmail}，并已重启 T3 Code。{standaloneNote}");
+                    if (restart.Warnings.Count > 0)
+                        _logger.Warn("T3 Code restart warnings: " + string.Join("; ", restart.Warnings));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"T3 Code force restart failed after switching to {SafeLogger.EmailFingerprint(targetEmail)}: {ex.Message}");
+                    var reason = ex is DomainException dex
+                        ? UiFormatting.ErrorText(dex.Code, dex.Message)
+                        : ex.Message;
+                    StyledDialogWindow.Show(
+                        _ownerWindow(),
+                        $"账号已成功切换到 {targetEmail}，但强制重启 T3 Code 未完成：\n\n{reason}\n\n请手动重启 T3 Code 以立即使用新账号。",
+                        "T3 Code 重启未完成",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                    _setHostStatus($"已切换到 {targetEmail}，但 T3 Code 重启未完成，请手动重启。");
+                }
+            }
+            else
+            {
+                _setHostStatus($"已切换到 {targetEmail}。" + (obs.QuotaReady ? "额度已更新。" : ""));
+            }
             WarnEligibilityIfNeeded(obs.Email, obs.QuotaError);
         }
         catch (DomainException ex)

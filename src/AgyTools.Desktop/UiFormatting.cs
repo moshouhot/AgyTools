@@ -50,6 +50,8 @@ public static class UiFormatting
         ["export_exists"] = "文件已存在，请选择新文件名。",
         ["export_empty"] = "当前没有可导出的账号。",
         ["update_busy"] = "另一项 AGY 更新正在进行，请稍候。",
+        ["t3_path_unavailable"] = "未找到可重启的 T3 Code 可执行文件路径，请手动重启 T3 Code。",
+        ["t3_restart_failed"] = "已结束 T3 Code，但重新启动失败，请手动启动 T3 Code。",
     };
 
     public static readonly MediaBrush BrushHealthy = Freeze(MediaColor.FromRgb(0x25, 0x63, 0xEB));
