@@ -21,6 +21,12 @@ public sealed record RefreshBatchReport(
     int Skipped,
     bool Cancelled);
 
+public sealed record AccountRemovalResult(
+    string Email,
+    bool AccountRemoved,
+    bool ProfileRemoved,
+    int FilesDeleted);
+
 public sealed partial class ProfileService
 {
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("agytools.managed-profile.v1");
@@ -71,6 +77,8 @@ public sealed partial class ProfileService
     {
         try
         {
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                bytes = bytes[3..];
             var node = JsonNode.Parse(bytes) as JsonObject
                 ?? throw new DomainException("backup_format", "Not a restorable AGY login backup.");
             var fmt = node["format"]?.GetValue<string>();
@@ -136,6 +144,37 @@ public sealed partial class ProfileService
             return string.IsNullOrWhiteSpace(rt) ? null : rt;
         }
         catch { return null; }
+    }
+
+    public static string? ComputeRefreshTokenHash(WindowsCredentialData? cred)
+    {
+        var rt = ExtractRefreshToken(cred);
+        if (string.IsNullOrEmpty(rt)) return null;
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(rt))).ToLowerInvariant();
+    }
+
+    public static bool IsSameAccountTokenRenewal(WindowsCredentialData? before, WindowsCredentialData? after)
+    {
+        if (before is null || after is null) return false;
+        if (before.Equals(after)) return true;
+        var rtBefore = ExtractRefreshToken(before);
+        var rtAfter = ExtractRefreshToken(after);
+        return !string.IsNullOrEmpty(rtBefore) && string.Equals(rtBefore, rtAfter, StringComparison.Ordinal);
+    }
+
+    private static bool MatchesCredentialOrRenewal(WindowsCredentialData? live, string? expectedFp, string? expectedRtHash)
+    {
+        if (live is null) return false;
+        var liveFp = Validation.ComputeWindowsFingerprint(live);
+        if (!string.IsNullOrEmpty(expectedFp) && string.Equals(liveFp, expectedFp, StringComparison.Ordinal))
+            return true;
+        if (!string.IsNullOrEmpty(expectedRtHash))
+        {
+            var liveRtHash = ComputeRefreshTokenHash(live);
+            if (!string.IsNullOrEmpty(liveRtHash) && string.Equals(liveRtHash, expectedRtHash, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 
     public bool IsProtectedOnDisk(string email, bool previous = false)
@@ -311,6 +350,106 @@ public sealed partial class ProfileService
         AtomicFiles.WriteNewText(targetPath, json);
     }
 
+    public (bool AddedActive, bool AddedPrevious) ImportLegacyProfilePair(
+        string email, LoginProfilePayload? previous, LoginProfilePayload active)
+    {
+        var key = Validation.NormalizeEmail(email);
+        Validation.ValidateProfilePayload(active);
+        if (previous is not null) Validation.ValidateProfilePayload(previous);
+        if (_store.ReadSnapshot().Profiles.ContainsKey(key)) return (false, false);
+
+        string? prevIdent = null;
+        string? prevPath = null;
+        var activeIdent = Guid.NewGuid().ToString("N");
+        var activePath = ProfileFilePath(activeIdent);
+        try
+        {
+            if (previous is not null && !previous.Equals(active))
+            {
+                prevIdent = Guid.NewGuid().ToString("N");
+                prevPath = ProfileFilePath(prevIdent);
+                AtomicFiles.WriteNewText(prevPath, EncodeManagedJson(previous));
+            }
+            AtomicFiles.WriteNewText(activePath, EncodeManagedJson(active));
+
+            var inserted = _store.Mutate(doc =>
+            {
+                if (doc.Profiles.ContainsKey(key)) return false;
+                doc.Profiles[key] = new ProfileIndexEntry
+                {
+                    Email = key,
+                    Active = activeIdent,
+                    Previous = prevIdent,
+                };
+                RegisterAccountUnsafe(doc, key);
+                return true;
+            });
+            if (!inserted)
+            {
+                try { File.Delete(activePath); } catch { }
+                if (prevPath is not null) try { File.Delete(prevPath); } catch { }
+                return (false, false);
+            }
+            return (true, prevIdent is not null);
+        }
+        catch
+        {
+            try { if (File.Exists(activePath)) File.Delete(activePath); } catch { }
+            if (prevPath is not null) try { if (File.Exists(prevPath)) File.Delete(prevPath); } catch { }
+            throw;
+        }
+    }
+
+    public AccountRemovalResult RemoveAccountComplete(string email)
+    {
+        var key = Validation.NormalizeEmail(email);
+        var snap = _store.ReadSnapshot();
+        var hasAccount = snap.Accounts.Any(a => a.Email.Equals(key, StringComparison.OrdinalIgnoreCase));
+        var hasProfile = snap.Profiles.TryGetValue(key, out var profEntry);
+        if (!hasAccount && !hasProfile)
+            throw new DomainException("account_missing", "This account is not recorded.");
+
+        var filesToDelete = new List<string>();
+        if (hasProfile && profEntry is not null)
+        {
+            foreach (var ident in new[] { profEntry.Active, profEntry.Previous })
+            {
+                if (!string.IsNullOrEmpty(ident))
+                    filesToDelete.Add(ProfileFilePath(ident));
+            }
+        }
+
+        // Delete managed login files honestly BEFORE removing index entries so any IO/permission error is surfaced.
+        var deletedCount = 0;
+        foreach (var path in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!File.Exists(path)) continue;
+            try
+            {
+                File.Delete(path);
+                deletedCount++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new DomainException("profile_io", $"Could not delete managed login file '{Path.GetFileName(path)}': {ex.Message}", ex);
+            }
+        }
+
+        var (accRemoved, profRemoved) = _store.Mutate(doc =>
+        {
+            var idx = doc.Accounts.FindIndex(a => a.Email.Equals(key, StringComparison.OrdinalIgnoreCase));
+            var aRem = idx >= 0;
+            if (aRem) doc.Accounts.RemoveAt(idx);
+            doc.RemovedEmails.Add(key);
+            var pRem = doc.Profiles.Remove(key);
+            doc.SkipAutoEmails.Add(key);
+            return (aRem, pRem);
+        });
+
+        _logger.Info($"removed account {key}: account={accRemoved}, profile={profRemoved}, files_deleted={deletedCount}");
+        return new AccountRemovalResult(key, accRemoved, profRemoved, deletedCount);
+    }
+
     public void ForgetProfile(string email)
     {
         var key = Validation.NormalizeEmail(email);
@@ -362,13 +501,14 @@ public sealed partial class ProfileService
         {
             throw new DomainException("backup_wrong_account", "The current account differs from the requested account.");
         }
-        if (!before.Equals(_slot.Get()))
+        var after = _slot.Get();
+        if (after is null || (!before.Equals(after) && !IsSameAccountTokenRenewal(before, after)))
             throw new DomainException("backup_changed", "The AGY credential changed during identity verification.");
         var payload = Validation.ValidateProfilePayload(new LoginProfilePayload
         {
             Format = AppConstants.WindowsLoginFormat,
             Email = email,
-            Windows = before,
+            Windows = after,
         });
         return (obs, payload);
     }
@@ -509,8 +649,12 @@ public sealed partial class ProfileService
                 var fp = Validation.ComputeWindowsFingerprint(current);
                 if (fp == tx.TargetFingerprint)
                     msg = $"当前系统凭据与上次切换目标（{tx.TargetEmail}）一致，可确认并解除锁定。";
+                else if (MatchesCredentialOrRenewal(current, tx.TargetFingerprint, tx.TargetRefreshTokenHash))
+                    msg = $"当前系统凭据属于上次切换目标（{tx.TargetEmail}，含令牌续期），可恢复切换前账号或解除锁定。";
                 else if (tx.PreviousPresent && fp == tx.PreviousFingerprint)
                     msg = $"当前系统凭据仍是切换前账号（{tx.PreviousEmail}），可确认并解除锁定。";
+                else if (tx.PreviousPresent && MatchesCredentialOrRenewal(current, tx.PreviousFingerprint, tx.PreviousRefreshTokenHash))
+                    msg = $"当前系统凭据属于切换前账号（{tx.PreviousEmail}，含令牌续期），可确认并解除锁定。";
                 else if (!tx.PreviousPresent && current is null)
                     msg = "当前系统凭据仍为空，可确认并解除锁定。";
                 else
@@ -531,7 +675,9 @@ public sealed partial class ProfileService
             TargetEmail = tx.TargetEmail,
             PreviousPresent = tx.PreviousPresent,
             PreviousFingerprint = tx.PreviousFingerprint,
+            PreviousRefreshTokenHash = tx.PreviousRefreshTokenHash,
             TargetFingerprint = tx.TargetFingerprint,
+            TargetRefreshTokenHash = tx.TargetRefreshTokenHash,
             CreatedAt = tx.CreatedAt,
             CanRestore = canRestore,
             State = state,
@@ -573,8 +719,9 @@ public sealed partial class ProfileService
         if (Validation.ComputeWindowsFingerprint(prev.Windows) != notice.PreviousFingerprint)
             throw new DomainException("backup_format", "Pre-switch backup fingerprint mismatch.");
         var current = _slot.Get();
-        var fp = Validation.ComputeWindowsFingerprint(current);
-        if (current is not null && fp != notice.TargetFingerprint && fp != notice.PreviousFingerprint)
+        var matchesTarget = MatchesCredentialOrRenewal(current, notice.TargetFingerprint, notice.TargetRefreshTokenHash);
+        var matchesPrevious = MatchesCredentialOrRenewal(current, notice.PreviousFingerprint, notice.PreviousRefreshTokenHash);
+        if (current is not null && !matchesTarget && !matchesPrevious)
             throw new DomainException("backup_changed", "The system login was changed by another process; refusing to overwrite.");
 
         _slot.Put(prev.Windows);
@@ -584,6 +731,18 @@ public sealed partial class ProfileService
         var obs = await _cli.QueryDefaultAsync(cliPath, _store, cancellationToken);
         if (!obs.Email.Equals(prev.Email, StringComparison.OrdinalIgnoreCase))
             throw new DomainException("switch_unverified", "Restored credential did not verify as the previous account.");
+
+        // If AGY renewed access_token of the restored previous account during verification, persist it cleanly.
+        var afterRestore = _slot.Get();
+        if (afterRestore is not null && !prev.Windows.Equals(afterRestore) && IsSameAccountTokenRenewal(prev.Windows, afterRestore))
+        {
+            try
+            {
+                SaveProfile(new LoginProfilePayload { Format = AppConstants.WindowsLoginFormat, Email = prev.Email, Windows = afterRestore },
+                    verifySourceSlot: true);
+            }
+            catch { }
+        }
 
         ArchiveRecoveryFiles(txId, notice.MarkerPath, notice.BackupPath);
         _store.RecordDefaultObservation(obs);
@@ -615,8 +774,9 @@ public sealed partial class ProfileService
         if (source is not null)
         {
             var (obsBefore, original) = await CaptureCurrentAsync(expected, cliPath, cancellationToken);
-            if (!source.Equals(original.Windows))
+            if (!source.Equals(original.Windows) && !IsSameAccountTokenRenewal(source, original.Windows))
                 throw new DomainException("backup_changed", "The original login changed.");
+            source = original.Windows;
             SaveProfile(original, verifySourceSlot: true);
             if (expected!.Equals(target, StringComparison.OrdinalIgnoreCase))
             {
@@ -627,6 +787,11 @@ public sealed partial class ProfileService
 
         if ((source is null && _slot.Get() is not null) || (source is not null && !source.Equals(_slot.Get())))
             throw new DomainException("backup_changed", "The source changed before the switch. Nothing was written.");
+
+        var targetFp = Validation.ComputeWindowsFingerprint(desired)!;
+        var targetRtHash = ComputeRefreshTokenHash(desired);
+        var sourceFp = Validation.ComputeWindowsFingerprint(source);
+        var sourceRtHash = ComputeRefreshTokenHash(source);
 
         var txId = $"switch-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}"[..31];
         Directory.CreateDirectory(_store.Paths.RecoveryDirectory);
@@ -645,8 +810,10 @@ public sealed partial class ProfileService
             PreviousEmail = expected,
             TargetEmail = target,
             PreviousPresent = source is not null,
-            PreviousFingerprint = Validation.ComputeWindowsFingerprint(source),
-            TargetFingerprint = Validation.ComputeWindowsFingerprint(desired)!,
+            PreviousFingerprint = sourceFp,
+            PreviousRefreshTokenHash = sourceRtHash,
+            TargetFingerprint = targetFp,
+            TargetRefreshTokenHash = targetRtHash,
             BackupFile = backupName,
             CreatedAt = DateTimeOffset.UtcNow.ToString("O"),
         });
@@ -669,12 +836,14 @@ public sealed partial class ProfileService
         }
         catch (Exception ex) when (ex is DomainException or IOException)
         {
-            if (source is null && _slot.ClearIfUnchanged(desired))
+            var liveAfterFail = _slot.Get();
+            var liveStillTarget = MatchesCredentialOrRenewal(liveAfterFail, targetFp, targetRtHash);
+            if (source is null && liveAfterFail is not null && liveStillTarget && _slot.ClearIfUnchanged(liveAfterFail))
             {
                 FinalizeRecovery();
                 throw new DomainException("switch_empty_restored", "Target verification failed; the slot is empty again.", ex);
             }
-            if (source is not null && desired.Equals(_slot.Get()))
+            if (source is not null && liveStillTarget)
             {
                 _slot.Put(source);
                 var restored = false;
@@ -694,18 +863,30 @@ public sealed partial class ProfileService
             throw new DomainException("switch_unverified", "Target not verified. No further login was overwritten.", ex);
         }
 
-        // Handle official access-token renewal during verification safely.
-        if (!desired.Equals(_slot.Get()))
+        // Handle official access-token renewal during verification safely without an unnecessary extra CLI call.
+        var liveAfterOk = _slot.Get();
+        if (!desired.Equals(liveAfterOk))
         {
-            try
+            if (liveAfterOk is not null && IsSameAccountTokenRenewal(desired, liveAfterOk))
             {
-                var (obsRenewed, renewed) = await CaptureCurrentAsync(target, cliPath, cancellationToken);
-                obs = obsRenewed;
-                SaveProfile(renewed, verifySourceSlot: true);
+                try
+                {
+                    var renewedPayload = Validation.ValidateProfilePayload(new LoginProfilePayload
+                    {
+                        Format = AppConstants.WindowsLoginFormat,
+                        Email = target,
+                        Windows = liveAfterOk,
+                    });
+                    SaveProfile(renewedPayload, verifySourceSlot: true);
+                }
+                catch (Exception ex) when (ex is DomainException or IOException)
+                {
+                    throw new DomainException("switch_unverified", "The login changed during renewal; refresh before retrying.", ex);
+                }
             }
-            catch (Exception ex) when (ex is DomainException or IOException)
+            else
             {
-                throw new DomainException("switch_unverified", "The login changed during renewal; refresh before retrying.", ex);
+                throw new DomainException("switch_unverified", "The system login changed concurrently during verification.", null);
             }
         }
 
@@ -724,7 +905,9 @@ public sealed partial class ProfileService
         public string TargetEmail { get; set; } = string.Empty;
         public bool PreviousPresent { get; set; }
         public string? PreviousFingerprint { get; set; }
+        public string? PreviousRefreshTokenHash { get; set; }
         public string TargetFingerprint { get; set; } = string.Empty;
+        public string? TargetRefreshTokenHash { get; set; }
         public string? BackupFile { get; set; }
         public string? CreatedAt { get; set; }
     }

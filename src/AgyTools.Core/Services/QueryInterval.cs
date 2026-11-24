@@ -96,3 +96,28 @@ public sealed class QueryInterval
         }
     }
 }
+
+/// <summary>
+/// Shared automatic-refresh gate used by startup, window wakeup, and periodic ticks (P2-02).
+/// Guarantees disabled auto-refresh and hidden/minimized (--tray) windows never trigger background queries.
+/// </summary>
+public static class AutoRefreshPolicy
+{
+    public static bool ShouldStartAutomaticRefresh(
+        bool autoRefreshEnabled,
+        bool windowVisible,
+        bool windowMinimized,
+        bool isBusy,
+        bool hasExpiredCache,
+        bool isDue = true,
+        int consecutiveFailures = 0,
+        bool allowRetryOnFailure = true)
+    {
+        if (!autoRefreshEnabled) return false;
+        if (!windowVisible || windowMinimized) return false;
+        if (isBusy) return false;
+        if (!allowRetryOnFailure && consecutiveFailures > 0) return false;
+        if (!isDue) return false;
+        return hasExpiredCache;
+    }
+}

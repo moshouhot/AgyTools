@@ -224,42 +224,41 @@ public sealed class NotificationService
         return null;
     }
 
-    public static string ComputeTurnKey(JsonObject evt)
+    private static readonly string[] ExplicitTurnIdFields =
+        ["turnId", "turn_id", "executionId", "execution_id", "responseId", "response_id", "messageId", "message_id", "eventId", "event_id"];
+
+    private static readonly string[] SessionScopeFields =
+        ["sessionId", "session_id", "runId", "run_id"];
+
+    /// <summary>
+    /// Computes an immutable event-bound turn key using only fields carried on the Stop event itself.
+    /// Never reads mutable live transcript file tail (which shifts as later turns append and would
+    /// cause delayed replays to duplicate-notify). Returns null when the event lacks a stable turn ID.
+    /// </summary>
+    public static string? ComputeTurnKey(JsonObject evt)
     {
-        string? txFp = null;
-        var txPath = evt["transcriptPath"]?.GetValue<string>();
-        if (!string.IsNullOrWhiteSpace(txPath) && File.Exists(txPath))
+        string? sessionScope = null;
+        foreach (var sf in SessionScopeFields)
         {
-            try
-            {
-                var info = new FileInfo(txPath);
-                var len = info.Length;
-                using var fs = new FileStream(txPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                if (len > 65536) fs.Seek(len - 65536, SeekOrigin.Begin);
-                var buf = new byte[(int)Math.Min(len, 65536)];
-                var read = fs.Read(buf, 0, buf.Length);
-                var text = Encoding.UTF8.GetString(buf, 0, read);
-                var lastLine = text.Split('\n').LastOrDefault(l => !string.IsNullOrWhiteSpace(l));
-                if (!string.IsNullOrEmpty(lastLine))
-                {
-                    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(lastLine.Trim())))[..16].ToLowerInvariant();
-                    txFp = $"tx:{len}:{hash}";
-                }
-            }
-            catch { }
+            var s = evt[sf]?.GetValue<string>()?.Trim();
+            if (!string.IsNullOrEmpty(s)) { sessionScope = s; break; }
         }
 
-        int? execNum = evt["executionNum"] is JsonValue ev && ev.TryGetValue<int>(out var n) ? n : null;
-        if (txFp is not null && execNum.HasValue) return $"exec:{execNum.Value}:{txFp}";
-        if (txFp is not null) return txFp;
-        if (execNum.HasValue) return $"exec:{execNum.Value}";
-        var fallback = JsonSerializer.Serialize(new
+        foreach (var field in ExplicitTurnIdFields)
         {
-            cid = evt["conversationId"]?.GetValue<string>(),
-            reason = evt["terminationReason"]?.GetValue<string>(),
-            name = evt["hookEventName"]?.GetValue<string>(),
-        });
-        return "evt:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fallback)))[..16].ToLowerInvariant();
+            var val = evt[field]?.GetValue<string>()?.Trim();
+            if (!string.IsNullOrEmpty(val))
+                return sessionScope is not null ? $"session:{sessionScope}:id:{val}" : $"id:{val}";
+        }
+
+        if (evt["executionNum"] is JsonValue ev && ev.TryGetValue<int>(out var execNum) && execNum >= 1)
+            return sessionScope is not null ? $"session:{sessionScope}:exec:{execNum}" : $"exec:{execNum}";
+
+        var ts = (evt["timestamp"]?.GetValue<string>() ?? evt["createdAt"]?.GetValue<string>())?.Trim();
+        if (!string.IsNullOrEmpty(ts))
+            return sessionScope is not null ? $"session:{sessionScope}:ts:{ts}" : $"ts:{ts}";
+
+        return null;
     }
 
     public JsonObject EvaluateStopEvent(JsonObject evt, bool checkEnabled = true)
@@ -283,8 +282,15 @@ public sealed class NotificationService
         if (binding is null)
             return new JsonObject { ["status"] = "ignored", ["reason"] = "not_bound" };
 
-        var turnKey = ComputeTurnKey(evt);
         var message = $"AGY 任务已完成 · {binding.Alias}\n时间：{DateTimeOffset.Now:HH:mm:ss}";
+        var turnKey = ComputeTurnKey(evt);
+        if (turnKey is null)
+        {
+            return checkEnabled
+                ? new JsonObject { ["status"] = "ignored", ["reason"] = "unstable_turn_key", ["conversation_id"] = cid }
+                : new JsonObject { ["status"] = "preview_only", ["reason"] = "unstable_turn_key", ["conversation_id"] = cid, ["alias"] = binding.Alias, ["message"] = message };
+        }
+
         return new JsonObject
         {
             ["status"] = "ready",
@@ -402,7 +408,14 @@ public sealed class NotificationService
         Directory.CreateDirectory(queueDir);
         var file = Path.Combine(queueDir, $"evt-{Guid.NewGuid():N}.json");
         var minimal = new JsonObject();
-        foreach (var k in new[] { "conversationId", "terminationReason", "fullyIdle", "error", "continuationActive", "executionNum", "transcriptPath", "hookEventName" })
+        foreach (var k in new[]
+        {
+            "conversationId", "terminationReason", "fullyIdle", "error", "continuationActive",
+            "executionNum", "hookEventName", "timestamp", "createdAt",
+            "turnId", "turn_id", "executionId", "execution_id", "responseId", "response_id",
+            "messageId", "message_id", "eventId", "event_id",
+            "sessionId", "session_id", "runId", "run_id",
+        })
         {
             if (evt.TryGetPropertyValue(k, out var val) && val is not null)
                 minimal[k] = val.DeepClone();
