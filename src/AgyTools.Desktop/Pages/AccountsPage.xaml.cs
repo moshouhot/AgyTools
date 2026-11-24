@@ -106,6 +106,9 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private string? _cliVersion;
     private bool _busy;
     private bool _batchActive;
+    private bool _refreshActive;
+    private bool _preempting;
+    private Task? _refreshTask;
     private string? _activeRefreshingEmail;
     private bool _waitingGap;
     private CancellationTokenSource? _opCts;
@@ -115,6 +118,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private DateTimeOffset _nextAutoDue = DateTimeOffset.MaxValue;
 
     public bool IsBusy => _busy;
+    private bool CanStartUserAction => (!_busy || _refreshActive) && !_preempting;
 
     public AccountsPage(
         StateStore store, IAgyCliService cli, ProfileService profiles, TransferService transfer,
@@ -426,13 +430,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         if (_smoke && _nextAutoDue == DateTimeOffset.MaxValue) ScheduleFromCache();
         UpdateScheduleStatusText(prefs);
 
-        HeroActionButton.Visibility = Visibility.Collapsed;
         StopBatchButton.Visibility = _batchActive ? Visibility.Visible : Visibility.Collapsed;
-        if (!_busy && _backgroundError == "usage_unverified_version")
-        {
-            HeroActionButton.Content = "兼容性检查";
-            HeroActionButton.Visibility = Visibility.Visible;
-        }
 
         // Recovery Banner
         if (recovery is not null)
@@ -448,7 +446,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
         // Toolbar buttons
         RefreshAllButton.IsEnabled = !_busy;
-        AddLoginButton.IsEnabled = !_busy;
+        AddLoginButton.IsEnabled = CanStartUserAction;
         ExportAccountsButton.IsEnabled = !_busy && accounts.Count > 0;
         ImportAccountsButton.IsEnabled = !_busy;
 
@@ -553,7 +551,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
             var showPrimary = !isCurrent;
             var primaryLabel = hasProf ? "切换到此账号" : "重新登录";
-            var canPrimary = !_busy && (recovery is null || !hasProf);
+            var canPrimary = CanStartUserAction && (recovery is null || !hasProf);
             var canRefreshCard = !_busy && (hasProf || isCurrent);
 
             var cacheLifetime = TimeSpan.FromMinutes(Math.Clamp(prefs.AutoRefreshMinutes, 2, 60));
@@ -601,9 +599,21 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     public async Task RefreshRoundAsync(bool force, bool automatic)
     {
-        if (_busy) return;
+        if (_busy || _preempting) return;
+        var task = RefreshRoundCoreAsync(force, automatic);
+        _refreshTask = task;
+        try { await task; }
+        finally
+        {
+            if (ReferenceEquals(_refreshTask, task)) _refreshTask = null;
+        }
+    }
+
+    private async Task RefreshRoundCoreAsync(bool force, bool automatic)
+    {
         _busy = true;
         _batchActive = true;
+        _refreshActive = true;
         _opCts = new CancellationTokenSource();
         var ct = _opCts.Token;
         var hadFailure = false;
@@ -760,6 +770,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         {
             _busy = false;
             _batchActive = false;
+            _refreshActive = false;
             _activeRefreshingEmail = null;
             _waitingGap = false;
             _opCts?.Dispose();
@@ -828,31 +839,37 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         _setHostStatus("当前查询结束后停止刷新…");
     }
 
-    private async void HeroAction_OnClick(object sender, RoutedEventArgs e)
+    private async Task<bool> PreemptActiveRefreshAsync(string statusMessage)
     {
-        if (_busy || _backgroundError != "usage_unverified_version") return;
-        _busy = true;
-        _setHostStatus("正在执行兼容性检查…");
+        if (_preempting) return false;
+        if (!_busy) return true;
+        if (!_refreshActive) return false;
+        _preempting = true;
+        _setHostStatus(statusMessage);
         RenderView();
         try
         {
-            var cliPath = _store.ReadSnapshot().Preferences.SelectedCliPath;
-            var res = await _cli.VerifyVersionCompatibilityAsync(cliPath, _store);
-            _cliVersion = res.Version;
-            _backgroundError = null;
-            _setHostStatus($"AGY {res.Version} 兼容性检查已通过。");
-            _busy = false;
-            await RefreshRoundAsync(force: true, automatic: false);
+            try { _opCts?.Cancel(); } catch { }
+            var pending = _refreshTask;
+            if (pending is not null)
+            {
+                try { await pending; } catch { }
+            }
+            return !_busy;
         }
-        catch (DomainException ex)
+        finally
         {
-            _busy = false;
+            _preempting = false;
             RenderView();
-            StyledDialogWindow.Show(_ownerWindow(), UiFormatting.ErrorText(ex.Code, ex.Message), "兼容性检查未通过", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
-    private void AddLogin_OnClick(object sender, RoutedEventArgs e) => OpenLoginDialog(expectedEmail: null);
+    private async void AddLogin_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (!CanStartUserAction) return;
+        if (!await PreemptActiveRefreshAsync("正在停止后台刷新，准备打开登录窗口…")) return;
+        OpenLoginDialog(expectedEmail: null);
+    }
 
     private async void OpenLoginDialog(string? expectedEmail)
     {
@@ -888,8 +905,20 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     private async Task RefreshSingleProfileAsync(string email)
     {
-        if (_busy) return;
+        if (_busy || _preempting) return;
+        var task = RefreshSingleProfileCoreAsync(email);
+        _refreshTask = task;
+        try { await task; }
+        finally
+        {
+            if (ReferenceEquals(_refreshTask, task)) _refreshTask = null;
+        }
+    }
+
+    private async Task RefreshSingleProfileCoreAsync(string email)
+    {
         _busy = true;
+        _refreshActive = true;
         _activeRefreshingEmail = email;
         _opCts = new CancellationTokenSource();
         RenderView();
@@ -927,6 +956,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         finally
         {
             _busy = false;
+            _refreshActive = false;
             _activeRefreshingEmail = null;
             _waitingGap = false;
             _opCts?.Dispose();
@@ -954,7 +984,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     private async void PrimaryCardAction_OnClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not WpfButton { Tag: string email } || _busy) return;
+        if (sender is not WpfButton { Tag: string email } || !CanStartUserAction) return;
+        if (!await PreemptActiveRefreshAsync($"正在停止后台刷新，准备切换到 {email}…")) return;
         var hasProf = _profiles.ListProfilesWithPreviousFlag().ContainsKey(email);
         if (!hasProf)
         {
@@ -974,7 +1005,9 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         try
         {
             var cliPath = _store.ReadSnapshot().Preferences.SelectedCliPath;
-            var obs = await _interval.RunAsync(ct => _profiles.SwitchAsync(targetEmail, source, cliPath, ct));
+            var obs = await _interval.RunAsync(
+                ct => _profiles.SwitchAsync(targetEmail, source, cliPath, ct),
+                waitSec => Dispatcher.Invoke(() => _setHostStatus($"等待 {Math.Ceiling(waitSec)} 秒后切换到 {targetEmail}…")));
             _defaultObservation = obs;
             _backgroundError = obs.QuotaReady ? null : obs.QuotaError;
             _setHostStatus($"已切换到 {targetEmail}。" + (obs.QuotaReady ? "额度已更新。" : ""));
