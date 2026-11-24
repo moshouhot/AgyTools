@@ -16,7 +16,7 @@ public class DomainException : Exception
 
 public static class AppConstants
 {
-    public const string Version = "1.2.3";
+    public const string Version = "1.2.4";
     public const string CredentialTarget = "gemini:antigravity";
     public const string WindowsLoginFormat = "agytools.windows-login.v1";
     public const string DpapiProfileFormat = "agytools.dpapi-profile.v1";
@@ -247,7 +247,7 @@ public sealed class AppPreferences
     public bool AutoRefreshEnabled { get; set; } = true;
 
     [JsonPropertyName("auto_refresh_minutes")]
-    public int AutoRefreshMinutes { get; set; } = 5;
+    public int AutoRefreshMinutes { get; set; } = 15;
 
     [JsonPropertyName("quota_alerts_enabled")]
     public bool QuotaAlertsEnabled { get; set; } = true;
