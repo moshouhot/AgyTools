@@ -22,7 +22,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-csharp.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1
 ```
 
-> 原 Python 版保留在 `prototype/` 目录，仍可通过 `pythonw -B AgyTools.pyw` 或 `tools\verify.ps1` 运行和验证。
+> 原 Python v1.0.0 参考版已归档至 `legacy-python/` 目录，仍可通过 `pythonw -B legacy-python\AgyTools.pyw` 或 `legacy-python\tools\verify.ps1` 运行和验证。
 
 ## 核心能力（对齐 CodexTools）
 
