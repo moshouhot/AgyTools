@@ -38,14 +38,66 @@ public static class CliRunner
 
     public static IReadOnlySet<string> Commands => KnownCommands;
 
-    public static bool IsCliInvocation(string[] args)
+    public static bool IsCliInvocation(string[] args) => ShouldRouteToCli(args);
+
+    /// <summary>
+    /// Decides whether the unified AgyTools executable should route to CliRunner (true) or the WPF GUI (false).
+    /// Any malformed or duplicate --state-dir, CLI subcommand, help/version flag, or unknown flag routes to CLI
+    /// so invalid invocations exit deterministically with code 2 instead of silently launching the GUI.
+    /// </summary>
+    public static bool ShouldRouteToCli(string[] args)
     {
         if (args.Length == 0) return false;
-        foreach (var a in args)
+
+        var stateDirCount = 0;
+        var hasSmoke = false;
+        var hasOutput = false;
+
+        for (var i = 0; i < args.Length; i++)
         {
-            if (a is "--version" or "-h" or "--help") return true;
-            if (KnownCommands.Contains(a)) return true;
+            var a = args[i];
+            if (a is "--help" or "-h" or "--version")
+                return true;
+
+            if (a == "--state-dir")
+            {
+                stateDirCount++;
+                if (stateDirCount > 1)
+                    return true;
+                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith('-'))
+                    return true;
+                i++;
+                continue;
+            }
+
+            if (a == "--output")
+            {
+                if (hasOutput)
+                    return true;
+                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith('-'))
+                    return true;
+                hasOutput = true;
+                i++;
+                continue;
+            }
+
+            if (a == "--smoke")
+            {
+                hasSmoke = true;
+                continue;
+            }
+
+            if (a is "--tray" or "--background" or "--live")
+                continue;
+
+            // Any subcommand, positional argument, or unknown flag routes to CLI.
+            return true;
         }
+
+        // --output is only valid for GUI smoke mode.
+        if (hasOutput && !hasSmoke)
+            return true;
+
         return false;
     }
 
@@ -132,6 +184,10 @@ public static class CliRunner
 
         try
         {
+            // Recover or clean up staged login profile deletions left by an interrupted removal before any operation.
+            try { profiles.RecoverStagedRemovals(); }
+            catch (Exception ex) { logger.Warn($"staged profile recovery skipped: {ex.Message}"); }
+
             // P1-01: Auto-migrate legacy Python database when pointing at a legacy directory or first upgrading default store.
             if (cmd != "migrate-legacy")
             {
@@ -192,7 +248,10 @@ public static class CliRunner
             {
                 var parsed = CommandArgs.Parse(args, [], [], 0, 1, "migrate-legacy [<python_state_dir>]");
                 var src = parsed.Positionals.Count == 1 ? parsed.Positionals[0] : store.Paths.LegacyPythonDirectory;
-                var res = LegacyPythonMigrationService.MigrateFromDirectory(src, store, profiles, logger, markDefaultMigrated: store.Paths.IsDefaultStoreDirectory);
+                var isInPlace = string.Equals(Path.GetFullPath(src), store.Paths.RootDirectory, StringComparison.OrdinalIgnoreCase);
+                var res = LegacyPythonMigrationService.MigrateFromDirectory(
+                    src, store, profiles, logger,
+                    markDefaultMigrated: store.Paths.IsDefaultStoreDirectory || isInPlace);
                 return (res, 0);
             }
             case "accounts":

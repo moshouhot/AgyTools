@@ -19,6 +19,10 @@ try {
     Write-Output $ver
     & $exe --help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'AgyTools.exe --help failed.' }
+    $dupA = Join-Path $projectRoot 'artifacts/csharp/dup-a'
+    $dupB = Join-Path $projectRoot 'artifacts/csharp/dup-b'
+    $dupProc = Start-Process -FilePath $exe -ArgumentList @('--state-dir', "`"$dupA`"", '--state-dir', "`"$dupB`"", '--tray') -NoNewWindow -PassThru -Wait
+    if ($dupProc.ExitCode -ne 2) { throw "AgyTools.exe duplicate --state-dir --tray expected exit 2, got $($dupProc.ExitCode)" }
 
     Write-Output "=== [4/4] Run WPF ShellSmoke (100% & 150% DPI, 0 binding errors) ==="
     $smokeDir = Join-Path $projectRoot ("artifacts/csharp/shell-" + [guid]::NewGuid().ToString('N').Substring(0, 8))

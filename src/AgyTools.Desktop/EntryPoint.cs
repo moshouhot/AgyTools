@@ -10,8 +10,6 @@ namespace AgyTools.Desktop;
 /// </summary>
 internal static class EntryPoint
 {
-    private static readonly string[] GuiFlags = ["--tray", "--background", "--smoke"];
-
     [DllImport("kernel32.dll")] private static extern IntPtr GetConsoleWindow();
     [DllImport("kernel32.dll")] private static extern uint GetConsoleProcessList(uint[] list, uint count);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -28,33 +26,7 @@ internal static class EntryPoint
         return app.Run();
     }
 
-    private static bool IsCli(string[] args)
-    {
-        if (args.Length == 0) return false;
-        // Validate --state-dir before checking GUI flags so "--state-dir --tray" or "--state-dir --version"
-        // routes to CliRunner and fails with exit code 2 instead of swallowing the flag as a path.
-        for (var i = 0; i < args.Length; i++)
-        {
-            if (args[i] == "--state-dir")
-            {
-                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith('-'))
-                    return true;
-                i++;
-            }
-        }
-        if (args.Contains("--help", StringComparer.Ordinal) || args.Contains("-h", StringComparer.Ordinal) || args.Contains("--version", StringComparer.Ordinal))
-            return true;
-        foreach (var flag in GuiFlags)
-            if (args.Contains(flag, StringComparer.Ordinal)) return false;
-        for (var i = 0; i < args.Length; i++)
-        {
-            if (args[i] == "--state-dir") { i++; continue; }
-            if (args[i] == "--live") continue;
-            // Any other positional command or unknown flag routes to CLI so typos exit 2 cleanly instead of opening GUI.
-            return true;
-        }
-        return false;
-    }
+    private static bool IsCli(string[] args) => CliRunner.ShouldRouteToCli(args);
 
     private static void HideOwnConsole()
     {

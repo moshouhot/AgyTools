@@ -599,6 +599,33 @@ internal static class Program
                 $"P2-B --state-dir {badFlag} must exit 2 instead of swallowing flag");
         }
 
+        // P2-D (v1.2.2): Duplicate --state-dir with --tray MUST route to CLI and fail with exit code 2!
+        var dirA = Path.Combine(root, "dup-a");
+        var dirB = Path.Combine(root, "dup-b");
+        Assert(CliRunner.ShouldRouteToCli(["--state-dir", dirA, "--state-dir", dirB, "--tray"]),
+            "P2-D duplicate --state-dir with --tray must route to CLI");
+        Assert(CliRunner.ShouldRouteToCli(["--tray", "--state-dir", dirA, "--state-dir", dirB]),
+            "P2-D --tray followed by duplicate --state-dir must route to CLI");
+        Assert(CliRunner.ShouldRouteToCli(["--state-dir", dirA, "--state-dir", dirB]),
+            "P2-D duplicate --state-dir without --tray must route to CLI");
+        Assert(CliRunner.ShouldRouteToCli(["--state-dir", "--tray"]),
+            "P2-D --state-dir --tray must route to CLI");
+        Assert(CliRunner.ShouldRouteToCli(["--output", dirA]),
+            "P2-D --output without --smoke must route to CLI");
+        Assert(!CliRunner.ShouldRouteToCli(["--state-dir", dirA, "--tray"]),
+            "valid single --state-dir with --tray must stay GUI");
+        Assert(!CliRunner.ShouldRouteToCli(["--tray", "--state-dir", dirA]),
+            "valid --tray with single --state-dir must stay GUI");
+        Assert(!CliRunner.ShouldRouteToCli(["--smoke", "--output", dirA]),
+            "valid --smoke --output must stay GUI");
+        {
+            var swO = new StringWriter();
+            var swE = new StringWriter();
+            var rcDupTray = await CliRunner.RunAsync(["--state-dir", dirA, "--state-dir", dirB, "--tray"], swO, swE, new StringReader(""), cli, slot);
+            Assert(rcDupTray == 2 && swE.ToString().StartsWith("invalid_arguments:"),
+                "P2-D duplicate --state-dir + --tray must exit 2 via CliRunner");
+        }
+
         // Valid refresh-usage paths continue working
         var (rcRefDef, outRefDef, _) = await Exec(["refresh-usage"]);
         Assert(rcRefDef == 0 && JsonNode.Parse(outRefDef)!["email"]!.GetValue<string>() == EmailA && cli.Calls == 1,
@@ -634,7 +661,61 @@ internal static class Program
         Assert(Directory.GetFiles(loginsDir, "*.json").Length == 2,
             "P1-C both login files must remain intact after rollback");
 
-        // Once unlocked, account-remove cleanly deletes BOTH files + index while leaving live slot untouched!
+        // P1-D (v1.2.2): Interrupted removal after staging files to .deleting-*.tmp MUST recover on restart!
+        {
+            var activeIdent = stSnap.Profiles[EmailA].Active;
+            var activeFilePath = Path.Combine(loginsDir, activeIdent + ".json");
+            var stagedActive = Path.Combine(loginsDir, $".deleting-{Guid.NewGuid():N}-{activeIdent}.json.tmp");
+            var stagedPrev = Path.Combine(loginsDir, $".deleting-{Guid.NewGuid():N}-{prevIdent}.json.tmp");
+            File.Move(activeFilePath, stagedActive);
+            File.Move(prevFilePath, stagedPrev);
+            Assert(Directory.GetFiles(loginsDir, "*.json").Length == 0, "expected both profile files staged");
+
+            // Simulate process restart via CLI: startup recovers both staged files back to their original paths!
+            var (rcAfterCrash, outAfterCrash, errAfterCrash) = await Exec(["profile-list"]);
+            Assert(rcAfterCrash == 0 && string.IsNullOrEmpty(errAfterCrash), $"P1-D restart after staged crash failed: {errAfterCrash}");
+            Assert(JsonNode.Parse(outAfterCrash)!["profiles"]!.AsArray().Count == 1, "P1-D profile index must survive staged crash");
+            Assert(File.Exists(activeFilePath) && File.Exists(prevFilePath),
+                "P1-D restart must restore both active and previous staged profile files");
+            Assert(Directory.GetFiles(loginsDir, ".deleting-*.tmp").Length == 0,
+                "P1-D no .deleting-*.tmp files should remain after recovery");
+            Assert(checkProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)) && checkProf.Load(EmailA, previous: true).Equals(Sample(EmailA, gen: 1)),
+                "P1-D recovered active and previous payloads must match originals");
+
+            // Also verify self-healing directly in Checkout/Load without going through CLI startup:
+            var stagedActive2 = Path.Combine(loginsDir, $".deleting-{Guid.NewGuid():N}-{activeIdent}.json.tmp");
+            File.Move(activeFilePath, stagedActive2);
+            Assert(checkProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)) && File.Exists(activeFilePath),
+                "P1-D ProfileService.Load must self-heal staged active profile");
+
+            // Also verify committed orphan cleanup (crash AFTER state.json committed, BEFORE File.Delete):
+            var orphanIdent = Guid.NewGuid().ToString("N");
+            var orphanStaged = Path.Combine(loginsDir, $".deleting-{Guid.NewGuid():N}-{orphanIdent}.json.tmp");
+            File.WriteAllText(orphanStaged, "{\"orphaned\":true}\n");
+            var cleanRes = checkProf.RecoverStagedRemovals();
+            Assert(cleanRes.Restored == 0 && cleanRes.Cleaned == 1 && !File.Exists(orphanStaged),
+                "P1-D committed orphan staged file must be deleted on recovery");
+
+            // Also verify locked staged file causes account-remove to fail honestly with profile_io
+            // (never mutating state.json or leaving plaintext files behind on a false "success"),
+            // and retrying after unlock cleanly removes BOTH files + index!
+            var stagedActive3 = Path.Combine(loginsDir, $".deleting-{Guid.NewGuid():N}-{activeIdent}.json.tmp");
+            File.Move(activeFilePath, stagedActive3);
+            using (var lockStaged = new FileStream(stagedActive3, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var (rcLockedStaged, _, errLockedStaged) = await Exec(["account-remove", EmailA]);
+                Assert(rcLockedStaged == 1 && errLockedStaged.StartsWith("profile_io:"),
+                    "v1.2.2 locked staged file must fail account-remove with profile_io instead of false success");
+                var snapStill = new StateStore(new AppPaths(stateDir)).ReadSnapshot();
+                Assert(snapStill.Accounts.Any(a => a.Email.Equals(EmailA, StringComparison.OrdinalIgnoreCase)) &&
+                       snapStill.Profiles.ContainsKey(EmailA),
+                    "v1.2.2 failed removal on locked staged file must keep state.json intact");
+                Assert(File.Exists(prevFilePath) && File.Exists(stagedActive3),
+                    "v1.2.2 failed removal on locked staged file must preserve both profile files");
+            }
+        }
+
+        // Once unlocked (starting from the staged-crash state), account-remove cleanly deletes BOTH files + index while leaving live slot untouched!
         var slotBeforeRemove = slot.Get();
         var (rcRem, outRem, _) = await Exec(["account-remove", EmailA]);
         Assert(rcRem == 0, "cli account-remove failed");
@@ -645,7 +726,8 @@ internal static class Program
         Assert(rcAccAfter == 0 && JsonNode.Parse(outAccAfter)!["accounts"]!.AsArray().Count == 0, "P1-04 accounts list not cleared");
         var (rcProfAfter, outProfAfter, _) = await Exec(["profile-list"]);
         Assert(rcProfAfter == 0 && JsonNode.Parse(outProfAfter)!["profiles"]!.AsArray().Count == 0, "P1-04 profile-list still contained removed account");
-        Assert(Directory.GetFiles(loginsDir, "*.json").Length == 0, "P1-04 plaintext login files remained on disk");
+        Assert(Directory.GetFiles(loginsDir, "*.json").Length == 0 && Directory.GetFiles(loginsDir, ".deleting-*.tmp").Length == 0,
+            "P1-04 plaintext login and staged files must all be deleted on disk");
         Assert(slot.Get()!.Equals(slotBeforeRemove), "P1-04 live system credential must remain untouched");
     }
 
@@ -779,6 +861,168 @@ internal static class Program
             "P1-B removed account was resurrected in accounts list");
         Assert(!csProf.ListProfilesWithPreviousFlag().ContainsKey(EmailB),
             "P1-B removed account profile was resurrected in profiles list");
+
+        // Case 4: P1 (v1.2.2) Locking ONLY legacy previous profile -> retry while locked MUST still fail,
+        // and retry after unlock MUST backfill Previous and mark Completed=true + version 2!
+        var prevOnlyDir = Path.Combine(root, "cs-store-prev-lock");
+        var prevOnlyPaths = new AppPaths(prevOnlyDir, legacyPythonDirectory: pyDir);
+        var prevOnlyStore = new StateStore(prevOnlyPaths);
+        using var prevOnlyLog = new SafeLogger(prevOnlyPaths.LogsDirectory);
+        var prevOnlyProf = new ProfileService(prevOnlyStore, cli, slot, prevOnlyLog);
+        var lockedPrevPath = Path.Combine(pyLogins, prevA + ".json");
+        using (var holdPrevLock = new FileStream(lockedPrevPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var mPrev1 = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, prevOnlyStore, prevOnlyProf, prevOnlyLog, markDefaultMigrated: true);
+            Assert(mPrev1.Migrated && !mPrev1.Completed && mPrev1.ProfilesAdded == 2 && mPrev1.PreviousProfilesAdded == 0 && mPrev1.ProfilesFailed == 1,
+                "v1.2.2 lock-previous-only run 1 must import active profiles, report Completed=false and ProfilesFailed=1");
+            Assert(!prevOnlyStore.ReadSnapshot().Preferences.LegacyPythonMigrated &&
+                   prevOnlyStore.ReadSnapshot().Preferences.LegacyPythonMigrationVersion == 0,
+                "v1.2.2 LegacyPythonMigrated must stay false when only previous profile was locked");
+            Assert(prevOnlyProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)),
+                "v1.2.2 active profile should already be readable while previous awaits unlock");
+
+            // Retry via MigrateIfNeeded while previous is STILL locked: must NOT skip and falsely mark completed!
+            var mPrevStillLocked = LegacyPythonMigrationService.MigrateIfNeeded(prevOnlyStore, prevOnlyProf, prevOnlyLog);
+            Assert(mPrevStillLocked.Migrated && !mPrevStillLocked.Completed && mPrevStillLocked.ProfilesFailed == 1,
+                "v1.2.2 retry while previous is still locked must still fail and NOT mark completed");
+            Assert(!prevOnlyStore.ReadSnapshot().Preferences.LegacyPythonMigrated,
+                "v1.2.2 retry while previous is still locked must keep LegacyPythonMigrated=false");
+        }
+        // Now previous is unlocked: MigrateIfNeeded must backfill previous without clobbering active!
+        var mPrevFixed = LegacyPythonMigrationService.MigrateIfNeeded(prevOnlyStore, prevOnlyProf, prevOnlyLog);
+        Assert(mPrevFixed.Migrated && mPrevFixed.Completed && mPrevFixed.ProfilesAdded == 0 &&
+               mPrevFixed.PreviousProfilesAdded == 1 && mPrevFixed.ProfilesFailed == 0,
+            "v1.2.2 retry after unlocking previous must backfill previous and complete cleanly");
+        Assert(prevOnlyStore.ReadSnapshot().Preferences.LegacyPythonMigrated &&
+               prevOnlyStore.ReadSnapshot().Preferences.LegacyPythonMigrationVersion == LegacyPythonMigrationService.CurrentMigrationVersion,
+            "v1.2.2 completed migration must persist CurrentMigrationVersion");
+        Assert(prevOnlyProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)) &&
+               prevOnlyProf.Load(EmailA, previous: true).Equals(Sample(EmailA, gen: 1)),
+            "v1.2.2 both active (gen 2) and backfilled previous (gen 1) must be readable");
+        var mPrevNoOp = LegacyPythonMigrationService.MigrateIfNeeded(prevOnlyStore, prevOnlyProf, prevOnlyLog);
+        Assert(!mPrevNoOp.Migrated && mPrevNoOp.Completed,
+            "v1.2.2 subsequent MigrateIfNeeded must be a no-op once CurrentMigrationVersion completed");
+
+        // Case 5: P1 (v1.2.2) Upgrading from a v1.2.0 partially-migrated store with false LegacyPythonMigrated=true
+        // (version=0, missing previous for EmailA, missing active for EmailB? -> test both missing active & missing prev,
+        // plus missing agy-path.txt, while respecting an explicitly removed account)!
+        var v120Dir = Path.Combine(root, "cs-store-v120-partial");
+        var v120Paths = new AppPaths(v120Dir, legacyPythonDirectory: pyDir);
+        var v120Store = new StateStore(v120Paths);
+        using var v120Log = new SafeLogger(v120Paths.LogsDirectory);
+        var v120Prof = new ProfileService(v120Store, cli, slot, v120Log);
+        // Simulate v1.2.0 partial state: EmailA only has active (missing previous), EmailB was explicitly removed,
+        // SelectedCliPath was NOT migrated from agy-path.txt, and v1.2.0 falsely set LegacyPythonMigrated=true with version=0.
+        v120Prof.SaveProfile(Sample(EmailA, gen: 2), imported: true);
+        v120Store.Mutate(doc =>
+        {
+            doc.RemovedEmails.Add(EmailB);
+            doc.SkipAutoEmails.Add(EmailB);
+            doc.Preferences.LegacyPythonMigrated = true;
+            doc.Preferences.LegacyPythonMigrationVersion = 0; // v1.2.0 did not write a migration version
+            doc.Preferences.LegacyPythonMigrationSource = pyDir;
+            doc.Preferences.SelectedCliPath = null;
+        });
+
+        // Subcase 5a: If previous is STILL locked during v1.2.0 upgrade, false LegacyPythonMigrated=true must be cleared!
+        using (var holdPrevV120 = new FileStream(lockedPrevPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var mUpFail = LegacyPythonMigrationService.MigrateIfNeeded(v120Store, v120Prof, v120Log);
+            Assert(mUpFail.Migrated && !mUpFail.Completed && mUpFail.ProfilesFailed == 1,
+                "v1.2.2 upgrading v1.2.0 store with locked previous must attempt repair and report incomplete");
+            Assert(!v120Store.ReadSnapshot().Preferences.LegacyPythonMigrated &&
+                   v120Store.ReadSnapshot().Preferences.LegacyPythonMigrationVersion == 0,
+                "v1.2.2 must clear false v1.2.0 LegacyPythonMigrated=true when repair is still blocked");
+        }
+
+        // Subcase 5b: Once unlocked, MigrateIfNeeded automatically repairs missing previous + agy-path.txt,
+        // sets version=2, and does NOT resurrect removed EmailB!
+        var mUpOk = LegacyPythonMigrationService.MigrateIfNeeded(v120Store, v120Prof, v120Log);
+        Assert(mUpOk.Migrated && mUpOk.Completed && mUpOk.PreviousProfilesAdded == 1 && mUpOk.ProfilesFailed == 0,
+            "v1.2.2 upgrading v1.2.0 store after unlock must backfill missed previous profile");
+        var v120PrefsAfter = v120Store.ReadSnapshot().Preferences;
+        Assert(v120PrefsAfter.LegacyPythonMigrated &&
+               v120PrefsAfter.LegacyPythonMigrationVersion == LegacyPythonMigrationService.CurrentMigrationVersion,
+            "v1.2.2 upgraded store must record CurrentMigrationVersion");
+        Assert(v120PrefsAfter.SelectedCliPath == @"C:\CustomAgy\bin\agy.exe",
+            "v1.2.2 upgrade from v1.2.0 must repair missing agy-path.txt");
+        Assert(v120Prof.Load(EmailA, previous: true).Equals(Sample(EmailA, gen: 1)),
+            "v1.2.2 upgraded v1.2.0 store must now have EmailA previous profile");
+        Assert(!v120Store.ListAccounts().Any(a => a.Email.Equals(EmailB, StringComparison.OrdinalIgnoreCase)) &&
+               !v120Prof.ListProfilesWithPreviousFlag().ContainsKey(EmailB),
+            "v1.2.2 v1.2.0 upgrade repair must NEVER resurrect explicitly removed EmailB");
+
+        // Subcase 5c: In-place v1.2.0 legacy directory (--state-dir <pyDir>) with bogus LegacyPythonMigrated=true & missing active profile
+        var inPlaceV120Dir = Path.Combine(root, "py-v120-inplace");
+        Directory.CreateDirectory(Path.Combine(inPlaceV120Dir, "logins"));
+        File.Copy(dbPath, Path.Combine(inPlaceV120Dir, "prototype.sqlite3"));
+        File.Copy(Path.Combine(pyLogins, activeA + ".json"), Path.Combine(inPlaceV120Dir, "logins", activeA + ".json"));
+        File.Copy(Path.Combine(pyLogins, prevA + ".json"), Path.Combine(inPlaceV120Dir, "logins", prevA + ".json"));
+        File.Copy(Path.Combine(pyLogins, activeB + ".json"), Path.Combine(inPlaceV120Dir, "logins", activeB + ".json"));
+        File.Copy(Path.Combine(pyDir, "agy-path.txt"), Path.Combine(inPlaceV120Dir, "agy-path.txt"));
+        // Write a v1.2.0 state.json with LegacyPythonMigrated=true, no version, and NO profiles yet!
+        AtomicFiles.WriteJsonAtomic(Path.Combine(inPlaceV120Dir, "state.json"), new StoreDocument
+        {
+            Accounts = [new AccountEntry { Email = EmailA, Alias = "主账号", FirstSeen = "2026-11-23T01:00:00Z" }],
+            Preferences = new AppPreferences { LegacyPythonMigrated = true, LegacyPythonMigrationVersion = 0 },
+        });
+        var swOutInPlace = new StringWriter();
+        var swErrInPlace = new StringWriter();
+        var rcInPlace = await CliRunner.RunAsync(["--state-dir", inPlaceV120Dir, "accounts"], swOutInPlace, swErrInPlace, new StringReader(""), cli, slot);
+        Assert(rcInPlace == 0, $"v1.2.2 in-place v1.2.0 repair via CLI failed: {swErrInPlace}");
+        var inPlaceArr = JsonNode.Parse(swOutInPlace.ToString())!["accounts"]!.AsArray();
+        Assert(inPlaceArr.Count == 2 &&
+               inPlaceArr[0]!["has_profile"]!.GetValue<bool>() &&
+               inPlaceArr[0]!["has_previous_profile"]!.GetValue<bool>() &&
+               inPlaceArr[1]!["has_profile"]!.GetValue<bool>(),
+            "v1.2.2 in-place v1.2.0 repair must backfill all missing active + previous profiles");
+
+        // Case 6: P1 (v1.2.2) Two legacy DBs coexist (default %LOCALAPPDATA%\AgyTools\live AND a recorded LegacyPythonMigrationSource).
+        // MigrateIfNeeded MUST resume/repair from the recorded LegacyPythonMigrationSource and NEVER let the default legacy DB hijack it!
+        var defaultSiblingPyDir = Path.Combine(root, "py-default-sibling");
+        var defaultSiblingLogins = Path.Combine(defaultSiblingPyDir, "logins");
+        Directory.CreateDirectory(defaultSiblingLogins);
+        var activeC = "dddddddddddddddddddddddddddddddd";
+        AtomicFiles.WriteJsonAtomic(Path.Combine(defaultSiblingLogins, activeC + ".json"), Sample(EmailC, gen: 1));
+        var siblingDbPath = Path.Combine(defaultSiblingPyDir, "prototype.sqlite3");
+        var openSibRc = sqlite3_open_v2(Encoding.UTF8.GetBytes(siblingDbPath + "\0"), out var sibDb, 0x00000006, IntPtr.Zero);
+        Assert(openSibRc == 0 && sibDb != IntPtr.Zero, "failed to create sibling default legacy sqlite3 DB");
+        try
+        {
+            ExecSqlite(sibDb, "CREATE TABLE accounts(email TEXT PRIMARY KEY, alias TEXT NOT NULL, snapshot TEXT, first_seen TEXT);");
+            ExecSqlite(sibDb, "CREATE TABLE login_profiles(email TEXT PRIMARY KEY, active TEXT NOT NULL, previous TEXT);");
+            ExecSqlite(sibDb, $"INSERT INTO accounts VALUES('{EmailC}', '默认库独有', NULL, '2026-11-23T03:00:00Z');");
+            ExecSqlite(sibDb, $"INSERT INTO login_profiles VALUES('{EmailC}', '{activeC}', NULL);");
+        }
+        finally
+        {
+            _ = sqlite3_close(sibDb);
+        }
+
+        var dualStoreDir = Path.Combine(root, "cs-store-dual-legacy");
+        var dualPaths = new AppPaths(dualStoreDir, legacyPythonDirectory: defaultSiblingPyDir, isDefaultStoreDirectory: true);
+        var dualStore = new StateStore(dualPaths);
+        using var dualLog = new SafeLogger(dualPaths.LogsDirectory);
+        var dualProf = new ProfileService(dualStore, cli, slot, dualLog);
+        dualProf.SaveProfile(Sample(EmailA, gen: 2), imported: true);
+        dualStore.Mutate(doc =>
+        {
+            doc.RemovedEmails.Add(EmailB);
+            doc.SkipAutoEmails.Add(EmailB);
+            doc.Preferences.LegacyPythonMigrated = true;
+            doc.Preferences.LegacyPythonMigrationVersion = 0; // v1.2.0 unversioned marker
+            doc.Preferences.LegacyPythonMigrationSource = pyDir; // recorded custom source (NOT defaultSiblingPyDir)
+        });
+        var mDual = LegacyPythonMigrationService.MigrateIfNeeded(dualStore, dualProf, dualLog);
+        Assert(mDual.Migrated && mDual.Completed &&
+               string.Equals(mDual.SourceDirectory, Path.GetFullPath(pyDir), StringComparison.OrdinalIgnoreCase),
+            "v1.2.2 dual-legacy store must repair from recorded LegacyPythonMigrationSource, not default legacy DB");
+        Assert(dualProf.Load(EmailA, previous: true).Equals(Sample(EmailA, gen: 1)),
+            "v1.2.2 dual-legacy repair must backfill EmailA previous profile from recorded source");
+        Assert(!dualStore.ListAccounts().Any(a => a.Email.Equals(EmailC, StringComparison.OrdinalIgnoreCase)),
+            "v1.2.2 sibling default legacy DB must NOT hijack or pollute store with EmailC");
+        Assert(dualStore.ReadSnapshot().Preferences.LegacyPythonMigrationVersion == LegacyPythonMigrationService.CurrentMigrationVersion,
+            "v1.2.2 dual-legacy repair must advance migration version to CurrentMigrationVersion");
     }
 
     private static Task TestAutoRefreshPolicyAsync()

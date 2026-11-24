@@ -64,6 +64,8 @@ public partial class App : System.Windows.Application
             var cli = new AgyCliService();
             var slot = new WindowsCredentialSlot();
             var profiles = new ProfileService(store, cli, slot, _logger);
+            try { profiles.RecoverStagedRemovals(); }
+            catch (Exception ex) { _logger.Warn($"staged profile recovery skipped: {ex.Message}"); }
             try { LegacyPythonMigrationService.MigrateIfNeeded(store, profiles, _logger); }
             catch (Exception ex) { _logger.Warn($"legacy migration skipped: {ex.Message}"); }
             if (store.ReadSnapshot().Preferences.StartWithWindows)

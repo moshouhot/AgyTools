@@ -29,6 +29,13 @@ public sealed record LegacyMigrationResult(
 /// </summary>
 public static class LegacyPythonMigrationService
 {
+    /// <summary>
+    /// Migration completion schema version. v1.2.0 / early v1.2.1 wrote unversioned (0) completion flags
+    /// that could miss failed active/previous profiles or agy-path.txt; version 2 triggers an automatic
+    /// idempotent repair pass that respects RemovedEmails and only completes when all eligible data succeeds.
+    /// </summary>
+    public const int CurrentMigrationVersion = 2;
+
     private const int SqliteOpenReadOnly = 0x00000001;
     private const int SqliteOk = 0;
     private const int SqliteRow = 100;
@@ -54,29 +61,44 @@ public static class LegacyPythonMigrationService
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int sqlite3_finalize(IntPtr stmt);
 
+    private static bool IsMigrationCompleted(AppPreferences prefs) =>
+        prefs.LegacyPythonMigrated && prefs.LegacyPythonMigrationVersion >= CurrentMigrationVersion;
+
     public static LegacyMigrationResult MigrateIfNeeded(StateStore store, ProfileService profiles, SafeLogger? logger = null)
     {
         var paths = store.Paths;
-        // Case 1: Caller pointed --state-dir directly at a legacy Python state directory containing prototype.sqlite3.
-        // Retries automatically if a previous run had incomplete profile migration (LegacyPythonMigrated == false).
+        var hasStateFile = File.Exists(paths.StateFile);
+        var prefs = hasStateFile ? store.ReadSnapshot().Preferences : null;
+        if (prefs is not null && IsMigrationCompleted(prefs))
+        {
+            return new LegacyMigrationResult(false, true, null, 0, 0, 0, 0, 0, 0, 0, 0, false, "No legacy Python database migration needed.");
+        }
+
+        // Priority 1: If state.json already recorded a legacy migration source that has not completed CurrentMigrationVersion
+        // (e.g. upgraded from v1.2.0 or retrying a partial migration), always resume/repair from that recorded source so a
+        // sibling default legacy DB at %LOCALAPPDATA%\AgyTools\live never hijacks it.
+        if (prefs is not null && !string.IsNullOrWhiteSpace(prefs.LegacyPythonMigrationSource))
+        {
+            var recordedDir = Path.GetFullPath(prefs.LegacyPythonMigrationSource);
+            var recordedDb = Path.Combine(recordedDir, "prototype.sqlite3");
+            if (File.Exists(recordedDb))
+            {
+                return MigrateFromDirectory(recordedDir, store, profiles, logger, markDefaultMigrated: true);
+            }
+            return new LegacyMigrationResult(false, true, null, 0, 0, 0, 0, 0, 0, 0, 0, false, "Recorded legacy Python database is no longer present.");
+        }
+
+        // Priority 2: Caller pointed --state-dir directly at a legacy Python state directory containing prototype.sqlite3.
         var inPlaceDb = Path.Combine(paths.RootDirectory, "prototype.sqlite3");
         if (File.Exists(inPlaceDb))
         {
-            var alreadyDone = File.Exists(paths.StateFile) && store.ReadSnapshot().Preferences.LegacyPythonMigrated;
-            if (!alreadyDone)
-            {
-                return MigrateFromDirectory(paths.RootDirectory, store, profiles, logger, markDefaultMigrated: true);
-            }
+            return MigrateFromDirectory(paths.RootDirectory, store, profiles, logger, markDefaultMigrated: true);
         }
 
-        // Case 2: Default C# store upgrading from default Python %LOCALAPPDATA%\AgyTools\live.
+        // Priority 3: Default C# store upgrading from default Python %LOCALAPPDATA%\AgyTools\live.
         if (paths.IsDefaultStoreDirectory && File.Exists(paths.LegacyPythonDbFile))
         {
-            var doc = store.ReadSnapshot();
-            if (!doc.Preferences.LegacyPythonMigrated)
-            {
-                return MigrateFromDirectory(paths.LegacyPythonDirectory, store, profiles, logger, markDefaultMigrated: true);
-            }
+            return MigrateFromDirectory(paths.LegacyPythonDirectory, store, profiles, logger, markDefaultMigrated: true);
         }
 
         return new LegacyMigrationResult(false, true, null, 0, 0, 0, 0, 0, 0, 0, 0, false, "No legacy Python database migration needed.");
@@ -406,9 +428,42 @@ public static class LegacyPythonMigrationService
                     profilesSkipped++;
                     continue;
                 }
-                if (existingProfs.ContainsKey(email))
+                if (existingProfs.TryGetValue(email, out var hasPrevious))
                 {
-                    profilesSkipped++;
+                    // If Active already exists and either Previous is also present or legacy has no previous, skip.
+                    if (hasPrevious || string.IsNullOrWhiteSpace(prevIdent))
+                    {
+                        profilesSkipped++;
+                        continue;
+                    }
+
+                    // Active migrated earlier (e.g. previous file was locked on first pass or missed by v1.2.0):
+                    // attempt to backfill Previous without overwriting Active, and fail completion if still unreadable.
+                    var backfillPrevPath = Path.Combine(legacyLoginsDir, prevIdent + ".json");
+                    if (!File.Exists(backfillPrevPath))
+                    {
+                        profilesFailed++;
+                        logger?.Warn($"legacy previous profile missing for {email}: {prevIdent}.json");
+                        continue;
+                    }
+                    try
+                    {
+                        var backfillPrev = ProfileService.ReadExternalProfileFile(backfillPrevPath);
+                        if (!backfillPrev.Email.Equals(email, StringComparison.OrdinalIgnoreCase))
+                        {
+                            profilesFailed++;
+                            continue;
+                        }
+                        if (profiles.BackfillLegacyPreviousProfile(email, backfillPrev))
+                            prevProfilesAdded++;
+                        else
+                            profilesSkipped++;
+                    }
+                    catch (Exception ex)
+                    {
+                        profilesFailed++;
+                        logger?.Warn($"legacy previous profile backfill failed for {email}: {ex.Message}");
+                    }
                     continue;
                 }
 
@@ -489,13 +544,16 @@ public static class LegacyPythonMigrationService
                 }
             }
 
-            // Only mark migration completed when NO eligible login profiles or credential copies failed!
+            // Only mark migration completed (with CurrentMigrationVersion) when NO eligible login profiles
+            // or credential copies failed. If an older v1.2.0 store had a premature true flag and still has
+            // unreadable files, reset LegacyPythonMigrated back to false so retries keep running.
             var completed = profilesFailed == 0 && !tgCopyFailed;
-            if (markDefaultMigrated && completed)
+            if (markDefaultMigrated)
             {
                 store.Mutate(doc =>
                 {
-                    doc.Preferences.LegacyPythonMigrated = true;
+                    doc.Preferences.LegacyPythonMigrated = completed;
+                    doc.Preferences.LegacyPythonMigrationVersion = completed ? CurrentMigrationVersion : 0;
                     doc.Preferences.LegacyPythonMigrationSource = srcDir;
                 });
             }

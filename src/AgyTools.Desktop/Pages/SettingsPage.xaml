@@ -28,7 +28,7 @@
           <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
             <TextBlock Text="账号卡片排序：" FontSize="13" VerticalAlignment="Center" />
             <RadioButton x:Name="OrderFixedRadio" GroupName="CardOrder" Content="固定顺序（切号不跳动）" Margin="10,0,16,0" FontSize="13" VerticalAlignment="Center" Click="SavePrefs_OnClick" />
-            <RadioButton x:Name="OrderCurrentRadio" GroupName="CardOrder" Content="当前默认置顶" FontSize="13" VerticalAlignment="Center" Click="SavePrefs_OnClick" />
+            <RadioButton x:Name="OrderCurrentRadio" GroupName="CardOrder" Content="当前正在使用置顶" FontSize="13" VerticalAlignment="Center" Click="SavePrefs_OnClick" />
           </StackPanel>
         </StackPanel>
       </Border>

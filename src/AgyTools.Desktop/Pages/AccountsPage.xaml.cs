@@ -415,7 +415,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         }
         else
         {
-            DefaultEmailText.Text = "尚未检测到当前默认账号";
+            DefaultEmailText.Text = "尚未检测到当前正在使用的账号";
             DefaultNoteText.Text = !string.IsNullOrEmpty(_backgroundError)
                 ? UiFormatting.ErrorText(_backgroundError)
                 : "点击「刷新额度」或「＋ 登录新账号」开始管理。";

@@ -14,6 +14,7 @@ public sealed class AppPaths
     public string StateFile => Path.Combine(RootDirectory, "state.json");
     public string StateLockFile => Path.Combine(RootDirectory, "state.lock");
     public string LoginsDirectory => Path.Combine(RootDirectory, "logins");
+    public string LoginsLockFile => Path.Combine(RootDirectory, "logins.lock");
     public string RecoveryDirectory => Path.Combine(RootDirectory, "recovery");
     public string LogsDirectory => Path.Combine(RootDirectory, "logs");
     public string TelegramDirectory => Path.Combine(RootDirectory, "telegram");
@@ -21,15 +22,20 @@ public sealed class AppPaths
     public string WriterLockFile { get; }
     public string UpdateLockFile => Path.Combine(RootDirectory, "agytools-update.lock");
 
-    public AppPaths(string? stateDirectory = null, string? backupsDirectory = null, string? legacyPythonDirectory = null)
+    public AppPaths(
+        string? stateDirectory = null,
+        string? backupsDirectory = null,
+        string? legacyPythonDirectory = null,
+        bool? isDefaultStoreDirectory = null)
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(localAppData))
             localAppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local");
         var defaultStore = Path.GetFullPath(Path.Combine(localAppData, "AgyTools", "store"));
         RootDirectory = Path.GetFullPath(stateDirectory ?? defaultStore);
-        IsDefaultStoreDirectory = string.IsNullOrWhiteSpace(stateDirectory) ||
-                                  string.Equals(RootDirectory, defaultStore, StringComparison.OrdinalIgnoreCase);
+        IsDefaultStoreDirectory = isDefaultStoreDirectory ??
+                                  (string.IsNullOrWhiteSpace(stateDirectory) ||
+                                   string.Equals(RootDirectory, defaultStore, StringComparison.OrdinalIgnoreCase));
         LegacyPythonDirectory = Path.GetFullPath(legacyPythonDirectory ?? Path.Combine(localAppData, "AgyTools", "live"));
         BackupsDirectory = Path.GetFullPath(backupsDirectory ?? Path.Combine(localAppData, "AgyTools", "backups"));
         WriterLockFile = Path.Combine(Path.GetDirectoryName(BackupsDirectory) ?? RootDirectory, "agytools-login-writer.lock");

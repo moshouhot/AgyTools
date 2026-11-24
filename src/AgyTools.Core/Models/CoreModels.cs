@@ -16,7 +16,7 @@ public class DomainException : Exception
 
 public static class AppConstants
 {
-    public const string Version = "1.2.1";
+    public const string Version = "1.2.2";
     public const string CredentialTarget = "gemini:antigravity";
     public const string WindowsLoginFormat = "agytools.windows-login.v1";
     public const string DpapiProfileFormat = "agytools.dpapi-profile.v1";
@@ -281,6 +281,9 @@ public sealed class AppPreferences
 
     [JsonPropertyName("legacy_python_migrated")]
     public bool LegacyPythonMigrated { get; set; }
+
+    [JsonPropertyName("legacy_python_migration_version")]
+    public int LegacyPythonMigrationVersion { get; set; }
 
     [JsonPropertyName("legacy_python_migration_source")]
     public string? LegacyPythonMigrationSource { get; set; }

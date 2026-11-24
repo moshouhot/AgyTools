@@ -27,12 +27,20 @@ public sealed record AccountRemovalResult(
     bool ProfileRemoved,
     int FilesDeleted);
 
+public sealed record StagedRecoveryResult(
+    int Restored,
+    int Cleaned,
+    int Failed);
+
 public sealed partial class ProfileService
 {
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("agytools.managed-profile.v1");
 
     [GeneratedRegex(@"^\d{8}T\d{6}Z-[0-9a-f]{10}\.json$", RegexOptions.CultureInvariant)]
     private static partial Regex LegacyBackupNameRegex();
+
+    [GeneratedRegex(@"^\.deleting-[0-9a-f]{32}-([0-9a-f]{32})\.json\.tmp$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex StagedDeleteFileRegex();
 
     private readonly StateStore _store;
     private readonly IAgyCliService _cli;
@@ -114,6 +122,11 @@ public sealed partial class ProfileService
         if (string.IsNullOrEmpty(ident))
             throw new DomainException("profile_missing", "No matching saved login version.");
         var path = ProfileFilePath(ident);
+        if (!File.Exists(path))
+        {
+            // Self-heal if a previous account removal crashed after staging files to .deleting-*.tmp
+            RecoverStagedRemovals();
+        }
         if (!File.Exists(path))
             throw new DomainException("profile_io", "Managed login profile file is missing.");
         var payload = DecodeManagedBytes(File.ReadAllBytes(path));
@@ -374,6 +387,7 @@ public sealed partial class ProfileService
 
             var inserted = _store.Mutate(doc =>
             {
+                if (doc.RemovedEmails.Contains(key) || doc.SkipAutoEmails.Contains(key)) return false;
                 if (doc.Profiles.ContainsKey(key)) return false;
                 doc.Profiles[key] = new ProfileIndexEntry
                 {
@@ -400,23 +414,186 @@ public sealed partial class ProfileService
         }
     }
 
+    public bool BackfillLegacyPreviousProfile(string email, LoginProfilePayload previous)
+    {
+        var key = Validation.NormalizeEmail(email);
+        Validation.ValidateProfilePayload(previous);
+        if (!previous.Email.Equals(key, StringComparison.OrdinalIgnoreCase))
+            throw new DomainException("backup_format", "The profile does not belong to the selected account.");
+
+        var snap = _store.ReadSnapshot();
+        if (snap.RemovedEmails.Contains(key) || snap.SkipAutoEmails.Contains(key))
+            return false;
+        if (!snap.Profiles.TryGetValue(key, out var existing) || !string.IsNullOrEmpty(existing.Previous))
+            return false;
+
+        if (!string.IsNullOrEmpty(existing.Active))
+        {
+            var activePath = ProfileFilePath(existing.Active);
+            if (File.Exists(activePath))
+            {
+                try
+                {
+                    if (DecodeManagedBytes(File.ReadAllBytes(activePath)).Equals(previous))
+                        return false;
+                }
+                catch { }
+            }
+        }
+
+        var prevIdent = Guid.NewGuid().ToString("N");
+        var prevPath = ProfileFilePath(prevIdent);
+        try
+        {
+            AtomicFiles.WriteNewText(prevPath, EncodeManagedJson(previous));
+            var updated = _store.Mutate(doc =>
+            {
+                if (doc.RemovedEmails.Contains(key) || doc.SkipAutoEmails.Contains(key)) return false;
+                if (!doc.Profiles.TryGetValue(key, out var cur) || !string.IsNullOrEmpty(cur.Previous)) return false;
+                cur.Previous = prevIdent;
+                return true;
+            });
+            if (!updated)
+            {
+                try { File.Delete(prevPath); } catch { }
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            try { if (File.Exists(prevPath)) File.Delete(prevPath); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Recovers or cleans up `.deleting-&lt;tx&gt;-&lt;ident&gt;.json.tmp` files left behind when a previous
+    /// RemoveAccountComplete process crashed mid-operation.
+    /// - If state.json still references &lt;ident&gt; (crash before commit): restores &lt;ident&gt;.json.
+    /// - If state.json no longer references &lt;ident&gt; (crash after commit): deletes the orphaned temp file.
+    /// </summary>
+    public StagedRecoveryResult RecoverStagedRemovals()
+    {
+        var dir = _store.Paths.LoginsDirectory;
+        if (!Directory.Exists(dir)) return new StagedRecoveryResult(0, 0, 0);
+        if (!Directory.EnumerateFiles(dir, ".deleting-*.tmp").Any())
+            return new StagedRecoveryResult(0, 0, 0);
+
+        using var _ = new FileMutexLock(_store.Paths.LoginsLockFile);
+        return RecoverStagedRemovalsLocked();
+    }
+
+    private StagedRecoveryResult RecoverStagedRemovalsLocked()
+    {
+        var dir = _store.Paths.LoginsDirectory;
+        if (!Directory.Exists(dir)) return new StagedRecoveryResult(0, 0, 0);
+
+        var stagedFiles = Directory.EnumerateFiles(dir, ".deleting-*.tmp")
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .ThenBy(p => p, StringComparer.Ordinal)
+            .ToList();
+        if (stagedFiles.Count == 0) return new StagedRecoveryResult(0, 0, 0);
+
+        var snap = _store.ReadSnapshot();
+        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in snap.Profiles.Values)
+        {
+            if (!string.IsNullOrEmpty(entry.Active)) referenced.Add(entry.Active);
+            if (!string.IsNullOrEmpty(entry.Previous)) referenced.Add(entry.Previous);
+        }
+
+        var restored = 0;
+        var cleaned = 0;
+        var failed = 0;
+        foreach (var stagedPath in stagedFiles)
+        {
+            var match = StagedDeleteFileRegex().Match(Path.GetFileName(stagedPath));
+            if (!match.Success) continue;
+            var ident = match.Groups[1].Value.ToLowerInvariant();
+            var originalPath = ProfileFilePath(ident);
+            try
+            {
+                if (referenced.Contains(ident))
+                {
+                    if (!File.Exists(originalPath))
+                    {
+                        File.Move(stagedPath, originalPath);
+                        restored++;
+                        _logger.Info($"recovered staged login profile after interrupted removal: {ident}.json");
+                    }
+                    else
+                    {
+                        File.Delete(stagedPath);
+                        cleaned++;
+                        _logger.Info($"cleaned redundant staged login file: {Path.GetFileName(stagedPath)}");
+                    }
+                }
+                else
+                {
+                    File.Delete(stagedPath);
+                    cleaned++;
+                    _logger.Info($"cleaned committed staged login file: {Path.GetFileName(stagedPath)}");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                failed++;
+                _logger.Warn($"staged login recovery deferred for {Path.GetFileName(stagedPath)}: {ex.Message}");
+            }
+        }
+        return new StagedRecoveryResult(restored, cleaned, failed);
+    }
+
+    private List<string> FindRemainingStagedFilesForIdents(HashSet<string> targetIdents)
+    {
+        var matches = new List<string>();
+        var dir = _store.Paths.LoginsDirectory;
+        if (targetIdents.Count == 0 || !Directory.Exists(dir)) return matches;
+        foreach (var stagedPath in Directory.EnumerateFiles(dir, ".deleting-*.tmp"))
+        {
+            var match = StagedDeleteFileRegex().Match(Path.GetFileName(stagedPath));
+            if (match.Success && targetIdents.Contains(match.Groups[1].Value))
+                matches.Add(stagedPath);
+        }
+        return matches;
+    }
+
     public AccountRemovalResult RemoveAccountComplete(string email)
     {
         var key = Validation.NormalizeEmail(email);
+        using var _ = new FileMutexLock(_store.Paths.LoginsLockFile);
+        RecoverStagedRemovalsLocked();
+
         var snap = _store.ReadSnapshot();
         var hasAccount = snap.Accounts.Any(a => a.Email.Equals(key, StringComparison.OrdinalIgnoreCase));
         var hasProfile = snap.Profiles.TryGetValue(key, out var profEntry);
         if (!hasAccount && !hasProfile)
             throw new DomainException("account_missing", "This account is not recorded.");
 
+        var targetIdents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var filesToDelete = new List<string>();
         if (hasProfile && profEntry is not null)
         {
             foreach (var ident in new[] { profEntry.Active, profEntry.Previous })
             {
                 if (!string.IsNullOrEmpty(ident))
+                {
+                    targetIdents.Add(ident);
                     filesToDelete.Add(ProfileFilePath(ident));
+                }
             }
+        }
+
+        // If any staged deletion file for this account is still present after RecoverStagedRemovalsLocked()
+        // (e.g. still locked by another process), fail honestly BEFORE mutating state.json so removal never
+        // reports success while leaving plaintext credentials on disk.
+        var blockingStaged = FindRemainingStagedFilesForIdents(targetIdents);
+        if (blockingStaged.Count > 0)
+        {
+            throw new DomainException(
+                "profile_io",
+                $"Could not delete staged managed login file '{Path.GetFileName(blockingStaged[0])}' because it is still in use or inaccessible.");
         }
 
         // Transactional staged removal: rename files inside logins/ first so any lock/permission failure
