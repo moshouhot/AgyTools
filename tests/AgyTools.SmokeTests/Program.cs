@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgyTools.Cli;
@@ -27,12 +29,14 @@ internal static class Program
             await Run("Quota parser, identity extraction, eligibility classification", TestQuotaParsingAsync);
             await Run("QueryInterval 15s pacing, failure spacing, cancellation & cross-process sync", () => TestQueryIntervalAsync(root));
             await Run("Raw plaintext managed profiles, legacy DPAPI auto-conversion & export", () => TestProfilesAsync(root));
-            await Run("Crash-safe switch, rollback, recovery lock, restore & abandon", () => TestSwitchAndRecoveryAsync(root));
+            await Run("Crash-safe switch, rollback, recovery lock, restore & abandon (incl. P1-02 token renewal)", () => TestSwitchAndRecoveryAsync(root));
             await Run("Full account zip export/import (raw JSON logins + snapshots) & zip-slip guard", () => TestTransferAsync(root));
             await Run("Updater running-process guard & status classification", () => TestUpdaterAsync(root));
-            await Run("Telegram DPAPI creds, Stop contract, transcript turn key, unknown-first dedupe & workspace hooks", () => TestTelegramAndHooksAsync(root));
+            await Run("Telegram DPAPI creds, Stop contract, event-bound turn key (P2-01), unknown-first dedupe & workspace hooks", () => TestTelegramAndHooksAsync(root));
             await Run("QuotaAlertTracker depletion, recovery & no spam", TestQuotaAlertsAsync);
-            await Run("English AI CLI contract (JSON stdout, exit codes, stdin/stdout, no leaks)", () => TestCliContractAsync(root));
+            await Run("English AI CLI contract, strict arg validation (P1-03) & unified removal (P1-04)", () => TestCliContractAsync(root));
+            await Run("Legacy Python SQLite migration (P1-01: accounts, active+previous logins, bindings, settings)", () => TestLegacyPythonMigrationAsync(root));
+            await Run("AutoRefreshPolicy visibility & toggle gate (P2-02)", TestAutoRefreshPolicyAsync);
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
             return 0;
@@ -60,7 +64,7 @@ internal static class Program
         if (!cond) throw new InvalidOperationException("Assertion failed: " + msg);
     }
 
-    private static LoginProfilePayload Sample(string email, int gen = 1) => new()
+    private static LoginProfilePayload Sample(string email, int gen = 1, string? refreshToken = null, string? accessToken = null) => new()
     {
         Format = AppConstants.WindowsLoginFormat,
         Email = email,
@@ -70,7 +74,11 @@ internal static class Program
             User = "fixture",
             Data = JsonSerializer.Serialize(new
             {
-                token = new { refresh_token = $"synthetic-{email}-{gen}" },
+                token = new
+                {
+                    refresh_token = refreshToken ?? $"synthetic-{email}-{gen}",
+                    access_token = accessToken ?? $"access-{email}-{gen}",
+                },
                 fixture_email = email,
                 generation = gen,
             }),
@@ -265,6 +273,63 @@ internal static class Program
 
         var restoredObs = await svc.RestoreRecoveryAsync(notice!.Id);
         Assert(restoredObs.Email == EmailA && svc.InspectRecovery() is null, "recovery restore failed");
+
+        // P1-02 Case 1: Source access-token renewal during CaptureCurrentAsync must NOT abort switch
+        cli.OnQueryDefault = () =>
+        {
+            var cur = slot.Get();
+            if (cur is not null && cur.Data.Contains("access-first@example.test-1"))
+            {
+                slot.Put(Sample(EmailA, gen: 1, refreshToken: $"synthetic-{EmailA}-1", accessToken: "access-first-renewed-1").Windows);
+            }
+        };
+        var obsAfterSrcRenew = await svc.SwitchAsync(EmailB, EmailA);
+        cli.OnQueryDefault = null;
+        Assert(obsAfterSrcRenew.Email == EmailB && svc.InspectRecovery() is null, "P1-02 source access-token renewal should succeed");
+        Assert(svc.Load(EmailA).Windows.Data.Contains("access-first-renewed-1"), "P1-02 renewed source token should be persisted");
+        await svc.SwitchAsync(EmailA, EmailB);
+
+        // P1-02 Case 2: Target access-token renewal followed by verification timeout -> leaves recoverable transaction (NOT severe),
+        // and user RestoreRecoveryAsync succeeds!
+        cli.ResetCalls();
+        cli.FailAfterCalls = 1; // call 1 captures source A; call 2 verifies target B (renews B then times out); rollback call 3 also fails
+        cli.OnQueryDefault = () =>
+        {
+            var cur = slot.Get();
+            if (cur is not null && cur.Data.Contains($"synthetic-{EmailB}-1") && cur.Data.Contains("access-studio@example.test-1"))
+            {
+                slot.Put(Sample(EmailB, gen: 1, refreshToken: $"synthetic-{EmailB}-1", accessToken: "access-studio-renewed-timeout").Windows);
+            }
+        };
+        var unverifiedRenew = false;
+        try { await svc.SwitchAsync(EmailB, EmailA); }
+        catch (DomainException ex) when (ex.Code == "switch_unverified") { unverifiedRenew = true; }
+        cli.FailAfterCalls = null;
+        cli.OnQueryDefault = null;
+        Assert(unverifiedRenew, "P1-02 expected switch_unverified after renewed target timeout");
+
+        var noticeRenew = svc.InspectRecovery(checkLiveSlot: true);
+        Assert(noticeRenew is not null && noticeRenew.State == "pending" && noticeRenew.CanRestore,
+            "P1-02 renewed target must be recognized as pending (not severe)");
+        var restoredRenew = await svc.RestoreRecoveryAsync(noticeRenew!.Id);
+        Assert(restoredRenew.Email == EmailA && svc.InspectRecovery() is null, "P1-02 RestoreRecoveryAsync must succeed after target token renewal");
+
+        // P1-02 Case 3: True concurrent external overwrite by a third account (EmailC) MUST still be rejected!
+        cli.ResetCalls();
+        cli.FailAfterCalls = 1;
+        var unverifiedThird = false;
+        try { await svc.SwitchAsync(EmailB, EmailA); }
+        catch (DomainException ex) when (ex.Code == "switch_unverified") { unverifiedThird = true; }
+        cli.FailAfterCalls = null;
+        Assert(unverifiedThird, "expected switch_unverified before concurrent test");
+        slot.Put(Sample(EmailC, gen: 99).Windows); // third account overwrote slot externally
+        var noticeThird = svc.InspectRecovery(checkLiveSlot: true);
+        Assert(noticeThird is not null && noticeThird.State == "severe", "true concurrent overwrite must be marked severe");
+        var refused = false;
+        try { await svc.RestoreRecoveryAsync(noticeThird!.Id); }
+        catch (DomainException ex) when (ex.Code == "backup_changed") { refused = true; }
+        Assert(refused, "true concurrent overwrite must be refused by RestoreRecoveryAsync");
+        svc.AbandonRecovery(noticeThird!.Id);
     }
 
     private static Task TestTransferAsync(string root)
@@ -380,11 +445,38 @@ internal static class Program
         var r2 = await svc.HandleStopAsync(evt, send: true);
         Assert(r2["reason"]?.GetValue<string>() == "already_attempted" && sentCount == 1, "unknown must NEVER auto-retry");
 
-        // New turn in transcript gets distinct turn key even with executionNum=1 after restart
+        // P2-01: Delayed replay of Turn 1 AFTER Turn 2 is appended to transcript MUST STILL be deduplicated!
         File.AppendAllText(txFile, "{\"turn\":2}\n");
-        var svcOk = new NotificationService(store, customSender: (_, _) => Task.FromResult(555L));
-        var r3 = await svcOk.HandleStopAsync(evt, send: true);
-        Assert(r3["status"]?.GetValue<string>() == "sent" && r3["message_id"]?.GetValue<long>() == 555L, "second turn should send");
+        var svcOk = new NotificationService(store, customSender: (_, _) => { sentCount++; return Task.FromResult(555L); });
+        var rLateReplay = await svcOk.HandleStopAsync(evt, send: true);
+        Assert(rLateReplay["status"]?.GetValue<string>() == "ignored" &&
+               rLateReplay["reason"]?.GetValue<string>() == "already_attempted" &&
+               sentCount == 1,
+            "P2-01 delayed replay after transcript growth must NOT duplicate-notify");
+
+        // P2-01: Distinct real Turn 2 (executionNum=2) sends cleanly once
+        var evtTurn2 = (JsonObject)evt.DeepClone();
+        evtTurn2["executionNum"] = 2;
+        var r3 = await svcOk.HandleStopAsync(evtTurn2, send: true);
+        Assert(r3["status"]?.GetValue<string>() == "sent" && r3["message_id"]?.GetValue<long>() == 555L && sentCount == 2,
+            "P2-01 distinct turn 2 should send once");
+
+        // P2-01: Event lacking any stable turn identity (no executionNum/turnId/timestamp) is preview-only, NEVER auto-sends
+        var evtUnstable = new JsonObject
+        {
+            ["conversationId"] = DemoCid,
+            ["terminationReason"] = "NO_TOOL_CALL",
+            ["fullyIdle"] = true,
+            ["transcriptPath"] = txFile,
+        };
+        var rUnstableSend = await svcOk.HandleStopAsync(evtUnstable, send: true);
+        Assert(rUnstableSend["status"]?.GetValue<string>() == "ignored" &&
+               rUnstableSend["reason"]?.GetValue<string>() == "unstable_turn_key" &&
+               sentCount == 2,
+            "P2-01 unstable turn key must never auto-send");
+        var rUnstablePreview = await svcOk.HandleStopAsync(evtUnstable, send: false);
+        Assert(rUnstablePreview["status"]?.GetValue<string>() == "preview_only",
+            "P2-01 unstable turn key should return preview_only in preview mode");
 
         // Workspace hook install, backup, preserve sibling, uninstall
         var ws = Path.Combine(root, "ws");
@@ -455,8 +547,184 @@ internal static class Program
         Assert(rcImp == 0 && JsonNode.Parse(swOutDest.ToString())!["profiles_added"]!.GetValue<int>() == 1, "cli accounts-import zip failed");
 
         var (rcHook, outHook, _) = await Exec(["hook-stop"],
-            JsonSerializer.Serialize(new { conversationId = DemoCid, terminationReason = "NO_TOOL_CALL", fullyIdle = true }));
+            JsonSerializer.Serialize(new { conversationId = DemoCid, terminationReason = "NO_TOOL_CALL", fullyIdle = true, executionNum = 1 }));
         Assert(rcHook == 0 && JsonNode.Parse(outHook)!["decision"]!.GetValue<string>() == "stop", "cli hook-stop failed");
+
+        // P1-03: Misspelled option (--emial), extra positional, missing value MUST exit 2 BEFORE calling AGY!
+        cli.ResetCalls();
+        var (rcTypo, outTypo, errTypo) = await Exec(["refresh-usage", "--emial", EmailB]);
+        Assert(rcTypo == 2 && string.IsNullOrEmpty(outTypo) && errTypo.StartsWith("invalid_arguments:") && cli.Calls == 0,
+            "P1-03 misspelled --emial must exit 2 without invoking AGY");
+        var (rcExtra, _, errExtra) = await Exec(["refresh-usage", EmailB]);
+        Assert(rcExtra == 2 && errExtra.StartsWith("invalid_arguments:") && cli.Calls == 0,
+            "P1-03 unexpected positional arg must exit 2 without invoking AGY");
+        var (rcMissingVal, _, errMissingVal) = await Exec(["refresh-usage", "--email"]);
+        Assert(rcMissingVal == 2 && errMissingVal.StartsWith("invalid_arguments:") && cli.Calls == 0,
+            "P1-03 missing option value must exit 2 without invoking AGY");
+
+        // Valid refresh-usage paths continue working
+        var (rcRefDef, outRefDef, _) = await Exec(["refresh-usage"]);
+        Assert(rcRefDef == 0 && JsonNode.Parse(outRefDef)!["email"]!.GetValue<string>() == EmailA && cli.Calls == 1,
+            "valid default refresh-usage failed");
+        var (rcRefEmail, outRefEmail, _) = await Exec(["refresh-usage", "--email", EmailA]);
+        Assert(rcRefEmail == 0 && JsonNode.Parse(outRefEmail)!["email"]!.GetValue<string>() == EmailA,
+            "valid --email refresh-usage failed");
+
+        // P1-04: CLI account-remove MUST delete account, quota cache, AND active+previous plaintext login files, while keeping live slot untouched!
+        // Create a second generation so both active AND previous files exist on disk.
+        var jsonV2 = Path.Combine(root, "a-v2.json");
+        AtomicFiles.WriteJsonAtomic(jsonV2, Sample(EmailA, gen: 2));
+        var (rcImp2, _, _) = await Exec(["accounts-import", jsonV2]);
+        Assert(rcImp2 == 0, "importing gen2 profile failed");
+        var loginsBefore = Directory.GetFiles(Path.Combine(stateDir, "logins"), "*.json");
+        Assert(loginsBefore.Length == 2, "expected active + previous login files before account-remove");
+
+        var slotBeforeRemove = slot.Get();
+        var (rcRem, outRem, _) = await Exec(["account-remove", EmailA]);
+        Assert(rcRem == 0, "cli account-remove failed");
+        var remJson = JsonNode.Parse(outRem)!;
+        Assert(remJson["removed"]!.GetValue<bool>() && remJson["profile_removed"]!.GetValue<bool>() && remJson["files_deleted"]!.GetValue<int>() == 2,
+            "P1-04 account-remove should report profile_removed=true and files_deleted=2");
+        var (rcAccAfter, outAccAfter, _) = await Exec(["accounts"]);
+        Assert(rcAccAfter == 0 && JsonNode.Parse(outAccAfter)!["accounts"]!.AsArray().Count == 0, "P1-04 accounts list not cleared");
+        var (rcProfAfter, outProfAfter, _) = await Exec(["profile-list"]);
+        Assert(rcProfAfter == 0 && JsonNode.Parse(outProfAfter)!["profiles"]!.AsArray().Count == 0, "P1-04 profile-list still contained removed account");
+        Assert(Directory.GetFiles(Path.Combine(stateDir, "logins"), "*.json").Length == 0, "P1-04 plaintext login files remained on disk");
+        Assert(slot.Get()!.Equals(slotBeforeRemove), "P1-04 live system credential must remain untouched");
+    }
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int sqlite3_open_v2(byte[] filenameUtf8, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int sqlite3_exec(IntPtr db, byte[] sqlUtf8, IntPtr cb, IntPtr arg, out IntPtr errMsg);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int sqlite3_close(IntPtr db);
+
+    private static void ExecSqlite(IntPtr db, string sql)
+    {
+        var rc = sqlite3_exec(db, Encoding.UTF8.GetBytes(sql + "\0"), IntPtr.Zero, IntPtr.Zero, out _);
+        Assert(rc == 0, $"sqlite3_exec failed ({rc}): {sql}");
+    }
+
+    private static async Task TestLegacyPythonMigrationAsync(string root)
+    {
+        // Build an authentic synthetic Python v1.0.0 live directory (prototype.sqlite3 + DPAPI active & previous logins + bindings + settings)
+        var pyDir = Path.Combine(root, "py-legacy-live");
+        var pyLogins = Path.Combine(pyDir, "logins");
+        Directory.CreateDirectory(pyLogins);
+        var dbPath = Path.Combine(pyDir, "prototype.sqlite3");
+
+        var activeA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        var prevA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        var activeB = "cccccccccccccccccccccccccccccccc";
+
+        // Write DPAPI-wrapped active + previous for EmailA and plaintext for EmailB
+        void WriteDpapiFile(string ident, LoginProfilePayload payload)
+        {
+            var plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, AtomicFiles.JsonIndented));
+            var cipher = WinDpapi.Protect(plain, Encoding.UTF8.GetBytes("agytools.managed-profile.v1"));
+            AtomicFiles.WriteJsonAtomic(Path.Combine(pyLogins, ident + ".json"), new
+            {
+                format = AppConstants.DpapiProfileFormat,
+                email = payload.Email,
+                dpapi = Convert.ToBase64String(cipher),
+            });
+        }
+        WriteDpapiFile(prevA, Sample(EmailA, gen: 1));
+        WriteDpapiFile(activeA, Sample(EmailA, gen: 2));
+        AtomicFiles.WriteJsonAtomic(Path.Combine(pyLogins, activeB + ".json"), Sample(EmailB, gen: 1));
+
+        var snapAJson = JsonSerializer.Serialize(new QuotaSnapshot
+        {
+            CapturedAt = DateTimeOffset.UtcNow.AddMinutes(-2).ToString("O"),
+            PlanTier = "Google AI Pro",
+            Quota = new() { ["gemini-weekly"] = new QuotaBucket { RemainingFraction = 0.91 } },
+        });
+
+        var openRc = sqlite3_open_v2(Encoding.UTF8.GetBytes(dbPath + "\0"), out var db, 0x00000006, IntPtr.Zero);
+        Assert(openRc == 0 && db != IntPtr.Zero, "failed to create synthetic legacy sqlite3 DB");
+        try
+        {
+            ExecSqlite(db, "CREATE TABLE accounts(email TEXT PRIMARY KEY, alias TEXT NOT NULL, snapshot TEXT, first_seen TEXT);");
+            ExecSqlite(db, "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+            ExecSqlite(db, "CREATE TABLE login_profiles(email TEXT PRIMARY KEY, active TEXT NOT NULL, previous TEXT);");
+            ExecSqlite(db, "CREATE TABLE bindings(conversation TEXT PRIMARY KEY, alias TEXT NOT NULL);");
+            ExecSqlite(db, $"INSERT INTO accounts VALUES('{EmailA}', '主账号', '{snapAJson.Replace("'", "''")}', '2026-11-23T01:00:00Z');");
+            ExecSqlite(db, $"INSERT INTO accounts VALUES('{EmailB}', '工作室', NULL, '2026-11-23T02:00:00Z');");
+            ExecSqlite(db, $"INSERT INTO login_profiles VALUES('{EmailA}', '{activeA}', '{prevA}');");
+            ExecSqlite(db, $"INSERT INTO login_profiles VALUES('{EmailB}', '{activeB}', NULL);");
+            ExecSqlite(db, $"INSERT INTO bindings VALUES('{DemoCid}', '旧库绑定');");
+            ExecSqlite(db, "INSERT INTO metadata VALUES('setting:minimize_to_tray', 'on');");
+            ExecSqlite(db, "INSERT INTO metadata VALUES('setting:auto_refresh_minutes', '12');");
+            ExecSqlite(db, "INSERT INTO metadata VALUES('setting:order_mode', 'current_first');");
+            ExecSqlite(db, "INSERT INTO metadata VALUES('setting:telegram_enabled', 'on');");
+            ExecSqlite(db, $"INSERT INTO metadata VALUES('profiles:intended', '{EmailA}');");
+        }
+        finally
+        {
+            _ = sqlite3_close(db);
+        }
+
+        // Case 1: Pointing C# CLI directly at the legacy Python directory via --state-dir auto-migrates everything!
+        var slot = new FakeSlot(null);
+        var cli = new FakeCli(slot);
+        var swOut = new StringWriter();
+        var swErr = new StringWriter();
+        var rc = await CliRunner.RunAsync(["--state-dir", pyDir, "accounts"], swOut, swErr, new StringReader(""), cli, slot);
+        Assert(rc == 0, $"P1-01 CLI accounts against legacy dir failed: {swErr}");
+        var accDoc = JsonNode.Parse(swOut.ToString())!;
+        var arr = accDoc["accounts"]!.AsArray();
+        Assert(arr.Count == 2, $"P1-01 expected 2 migrated accounts, got {arr.Count}");
+        Assert(arr[0]!["has_profile"]!.GetValue<bool>() && arr[0]!["has_previous_profile"]!.GetValue<bool>(),
+            "P1-01 active + previous profiles must both migrate");
+        Assert(File.Exists(dbPath), "P1-01 original prototype.sqlite3 must remain intact");
+
+        // Case 2: Separate C# store directory migrating via explicit repeatable migrate-legacy
+        var csDir = Path.Combine(root, "cs-store-migrated");
+        var csPaths = new AppPaths(csDir, legacyPythonDirectory: pyDir);
+        var csStore = new StateStore(csPaths);
+        using var csLog = new SafeLogger(csPaths.LogsDirectory);
+        var csProf = new ProfileService(csStore, cli, slot, csLog);
+        var m1 = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog);
+        Assert(m1.Migrated && m1.AccountsAdded == 2 && m1.ProfilesAdded == 2 && m1.PreviousProfilesAdded == 1 && m1.BindingsAdded == 1,
+            "P1-01 explicit migration counts mismatch");
+        Assert(!csProf.IsProtectedOnDisk(EmailA) && csProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)),
+            "P1-01 migrated active profile must be raw plaintext and match gen 2");
+        Assert(!csProf.IsProtectedOnDisk(EmailA, previous: true) && csProf.Load(EmailA, previous: true).Equals(Sample(EmailA, gen: 1)),
+            "P1-01 migrated previous profile must be raw plaintext and match gen 1");
+        var prefs = csStore.ReadSnapshot().Preferences;
+        Assert(prefs.MinimizeToTray && prefs.AutoRefreshMinutes == 12 && prefs.OrderMode == "current_first" && prefs.TelegramEnabled,
+            "P1-01 migrated settings mismatch");
+
+        // Repeatability / idempotency check
+        var m2 = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog);
+        Assert(m2.AccountsAdded == 0 && m2.ProfilesAdded == 0 && m2.BindingsAdded == 0,
+            "P1-01 repeated migration must be idempotent");
+    }
+
+    private static Task TestAutoRefreshPolicyAsync()
+    {
+        // P2-02: disabled -> never auto-refresh
+        Assert(!AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+            autoRefreshEnabled: false, windowVisible: true, windowMinimized: false, isBusy: false, hasExpiredCache: true),
+            "P2-02 disabled auto-refresh must never trigger");
+        // P2-02: hidden (--tray) -> never auto-refresh
+        Assert(!AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+            autoRefreshEnabled: true, windowVisible: false, windowMinimized: false, isBusy: false, hasExpiredCache: true),
+            "P2-02 hidden (--tray) window must never auto-refresh");
+        // P2-02: minimized -> never auto-refresh
+        Assert(!AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+            autoRefreshEnabled: true, windowVisible: true, windowMinimized: true, isBusy: false, hasExpiredCache: true),
+            "P2-02 minimized window must never auto-refresh");
+        // P2-02: visible + enabled + expired -> auto-refresh runs
+        Assert(AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+            autoRefreshEnabled: true, windowVisible: true, windowMinimized: false, isBusy: false, hasExpiredCache: true),
+            "P2-02 visible + enabled + expired must trigger auto-refresh");
+        // P2-02: visible + enabled + fresh cache -> skip
+        Assert(!AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+            autoRefreshEnabled: true, windowVisible: true, windowMinimized: false, isBusy: false, hasExpiredCache: false),
+            "P2-02 fresh cache must not auto-refresh");
+        return Task.CompletedTask;
     }
 
     private sealed class FakeSlot : ICredentialSlot
@@ -478,7 +746,9 @@ internal static class Program
         private readonly FakeSlot _slot;
         public string? ForceWrongEmail { get; set; }
         public int? FailAfterCalls { get; set; }
+        public Action? OnQueryDefault { get; set; }
         private int _calls;
+        public int Calls => _calls;
         public void ResetCalls() => _calls = 0;
 
         public FakeCli(FakeSlot slot) => _slot = slot;
@@ -492,6 +762,7 @@ internal static class Program
         public Task<QueryObservation> QueryDefaultAsync(string? selectedPath = null, StateStore? store = null, CancellationToken ct = default)
         {
             _calls++;
+            OnQueryDefault?.Invoke();
             if (FailAfterCalls.HasValue && _calls > FailAfterCalls.Value)
                 throw new DomainException("usage_timeout", "Simulated failure");
             var cur = _slot.Get() ?? throw new DomainException("agy_sign_in_required", "Signed out");
