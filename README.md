@@ -1,4 +1,4 @@
-# AGY 工具箱 · C# / .NET 10 / WPF v1.2.2（含 Python 参考版）
+# AGY 工具箱 · C# / .NET 10 / WPF v1.2.3（含 Python 参考版）
 
 ## 启动与使用（推荐：单文件 `AgyTools.exe`）
 
