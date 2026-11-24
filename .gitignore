@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+publish/
+artifacts/
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+*.pyo
+AgyTools.exe
+*.log
+*.tmp
