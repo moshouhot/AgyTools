@@ -16,7 +16,7 @@ public class DomainException : Exception
 
 public static class AppConstants
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.2.0";
     public const string CredentialTarget = "gemini:antigravity";
     public const string WindowsLoginFormat = "agytools.windows-login.v1";
     public const string DpapiProfileFormat = "agytools.dpapi-profile.v1";
@@ -278,6 +278,12 @@ public sealed class AppPreferences
 
     [JsonPropertyName("last_update")]
     public UpdateRecord? LastUpdate { get; set; }
+
+    [JsonPropertyName("legacy_python_migrated")]
+    public bool LegacyPythonMigrated { get; set; }
+
+    [JsonPropertyName("legacy_python_migration_source")]
+    public string? LegacyPythonMigrationSource { get; set; }
 }
 
 public sealed class RecoveryNotice
@@ -303,8 +309,14 @@ public sealed class RecoveryNotice
     [JsonPropertyName("previous_fingerprint")]
     public string? PreviousFingerprint { get; set; }
 
+    [JsonPropertyName("previous_refresh_token_hash")]
+    public string? PreviousRefreshTokenHash { get; set; }
+
     [JsonPropertyName("target_fingerprint")]
     public string TargetFingerprint { get; set; } = string.Empty;
+
+    [JsonPropertyName("target_refresh_token_hash")]
+    public string? TargetRefreshTokenHash { get; set; }
 
     [JsonPropertyName("created_at")]
     public string? CreatedAt { get; set; }

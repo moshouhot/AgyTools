@@ -8,6 +8,9 @@ namespace AgyTools.Core.Services;
 public sealed class AppPaths
 {
     public string RootDirectory { get; }
+    public bool IsDefaultStoreDirectory { get; }
+    public string LegacyPythonDirectory { get; }
+    public string LegacyPythonDbFile => Path.Combine(LegacyPythonDirectory, "prototype.sqlite3");
     public string StateFile => Path.Combine(RootDirectory, "state.json");
     public string StateLockFile => Path.Combine(RootDirectory, "state.lock");
     public string LoginsDirectory => Path.Combine(RootDirectory, "logins");
@@ -18,12 +21,16 @@ public sealed class AppPaths
     public string WriterLockFile { get; }
     public string UpdateLockFile => Path.Combine(RootDirectory, "agytools-update.lock");
 
-    public AppPaths(string? stateDirectory = null, string? backupsDirectory = null)
+    public AppPaths(string? stateDirectory = null, string? backupsDirectory = null, string? legacyPythonDirectory = null)
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(localAppData))
             localAppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local");
-        RootDirectory = Path.GetFullPath(stateDirectory ?? Path.Combine(localAppData, "AgyTools", "store"));
+        var defaultStore = Path.GetFullPath(Path.Combine(localAppData, "AgyTools", "store"));
+        RootDirectory = Path.GetFullPath(stateDirectory ?? defaultStore);
+        IsDefaultStoreDirectory = string.IsNullOrWhiteSpace(stateDirectory) ||
+                                  string.Equals(RootDirectory, defaultStore, StringComparison.OrdinalIgnoreCase);
+        LegacyPythonDirectory = Path.GetFullPath(legacyPythonDirectory ?? Path.Combine(localAppData, "AgyTools", "live"));
         BackupsDirectory = Path.GetFullPath(backupsDirectory ?? Path.Combine(localAppData, "AgyTools", "backups"));
         WriterLockFile = Path.Combine(Path.GetDirectoryName(BackupsDirectory) ?? RootDirectory, "agytools-login-writer.lock");
     }
