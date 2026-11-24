@@ -38,6 +38,7 @@ internal static class Program
             await Run("Legacy Python SQLite migration (P1-01: accounts, active+previous logins, bindings, settings)", () => TestLegacyPythonMigrationAsync(root));
             await Run("AutoRefreshPolicy visibility & toggle gate (P2-02)", TestAutoRefreshPolicyAsync);
             await Run("QuotaCachePolicy reset-aware expiry, 5s default gap & batch circuit-breaker (v1.2.4)", () => TestRefreshTimingPolicyAsync(root));
+            await Run("Switch process guard: agy.exe detection, T3 Code tree & force-restart", TestSwitchProcessGuardAndT3RestartAsync);
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
             return 0;
@@ -1113,6 +1114,112 @@ internal static class Program
         var report = await cbProf.RefreshManyAsync([EmailA, EmailB, EmailC], fastInterval);
         Assert(report.AbortedReason == "usage_rate_limited" && report.Results.Count == 1 && cbCli.ProfileCalls == 1,
             $"circuit-breaker must abort after 1 rate-limited account (got results={report.Results.Count}, calls={cbCli.ProfileCalls})");
+    }
+
+    private static async Task TestSwitchProcessGuardAndT3RestartAsync()
+    {
+        var t0 = new DateTimeOffset(2026, 11, 24, 19, 0, 0, TimeSpan.FromHours(8));
+        const string t3Exe = @"C:\Users\Demo\AppData\Local\Programs\t3code\T3 Code (Nightly).exe";
+        const string t3AgyExe = @"C:\Users\Demo\.t3\tools\antigravity-acp\win32-x64\versions\abc\agy.exe";
+        const string cliAgyExe = @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe";
+        const int selfPid = 14352;
+
+        // 1. No agy.exe running (even if T3 Code is running) => HasRunningAgy is false (no dialog needed).
+        var onlyT3 = ProcessRuntimeService.Analyze(
+        [
+            new RawProcessEntry(19496, 1000, "explorer.exe", @"C:\Windows\explorer.exe", t0.AddHours(-5)),
+            new RawProcessEntry(71472, 19496, "T3 Code (Nightly).exe", t3Exe, t0),
+            new RawProcessEntry(8572, 71472, "T3 Code (Nightly).exe", t3Exe, t0.AddSeconds(1)),
+        ], excludeParentPid: selfPid, excludeSelfPid: selfPid);
+        Assert(!onlyT3.HasRunningAgy, "no agy.exe should not trigger reminder");
+        Assert(onlyT3.HasRunningT3Code && onlyT3.CanRestartT3Code, "T3 Code should still be detected");
+
+        // 2. Standalone agy.exe without T3 Code => HasRunningAgy true, HasRunningT3Code false.
+        var standaloneOnly = ProcessRuntimeService.Analyze(
+        [
+            new RawProcessEntry(47432, 19496, "agy.exe", cliAgyExe, t0.AddDays(-2)),
+        ], excludeParentPid: selfPid, excludeSelfPid: selfPid);
+        Assert(standaloneOnly.HasRunningAgy && standaloneOnly.AgyProcesses.Count == 1, "standalone agy.exe must be detected");
+        Assert(!standaloneOnly.AgyProcesses[0].IsT3CodeManaged, "standalone agy.exe must not be marked T3-managed");
+        Assert(!standaloneOnly.HasRunningT3Code && !standaloneOnly.CanRestartT3Code, "T3 Code must not be detected");
+
+        // 3. Full realistic process tree: T3 Code root + helpers + acp-mcp-bridge + t3-resource-monitor + T3 agy.exe
+        //    + older standalone agy.exe + AgyTools' own transient child agy.exe + PID-reused parent guard.
+        var fullTree = new List<RawProcessEntry>
+        {
+            new(19496, 1000, "explorer.exe", @"C:\Windows\explorer.exe", t0.AddHours(-10)),
+            new(selfPid, 19496, "AgyTools.exe", @"C:\Tools\AgyTools.exe", t0.AddMinutes(-20)),
+            new(99001, selfPid, "agy.exe", cliAgyExe, t0.AddSeconds(-1)), // AgyTools' own child -> must be excluded
+            new(71472, 19496, "T3 Code (Nightly).exe", t3Exe, t0),
+            new(55196, 71472, "T3 Code (Nightly).exe", t3Exe, t0.AddSeconds(1)),
+            new(8572, 71472, "T3 Code (Nightly).exe", t3Exe, t0.AddSeconds(1)),
+            new(66256, 8572, "t3-resource-monitor.exe", @"C:\Users\Demo\AppData\Local\Programs\t3code\resources\t3-resource-monitor.exe", t0.AddSeconds(2)),
+            new(20252, 8572, "agy.exe", t3AgyExe, t0.AddMinutes(3)),
+            new(38400, 20252, "T3 Code (Nightly).exe", t3Exe, t0.AddMinutes(3).AddSeconds(2)), // acp-mcp-bridge child of agy.exe
+            new(47432, 19496, "agy.exe", cliAgyExe, t0.AddDays(-2)), // oldest standalone agy.exe
+            // PID reuse test: standalone agy started 1 day ago whose recorded ParentPid 71472 was later reused by T3 Code at t0.
+            new(55736, 71472, "agy.exe", cliAgyExe, t0.AddDays(-1)),
+        };
+
+        var snap = ProcessRuntimeService.Analyze(fullTree, excludeParentPid: selfPid, excludeSelfPid: selfPid);
+        Assert(snap.AgyProcesses.Count == 3, $"expected 3 external agy.exe processes, got {snap.AgyProcesses.Count}");
+        Assert(snap.AgyProcesses[0].Pid == 47432 && !snap.AgyProcesses[0].IsT3CodeManaged, "oldest standalone agy must be first");
+        Assert(snap.AgyProcesses[1].Pid == 55736 && !snap.AgyProcesses[1].IsT3CodeManaged, "PID-reused parent must not misclassify older standalone agy as T3-managed");
+        Assert(snap.AgyProcesses[2].Pid == 20252 && snap.AgyProcesses[2].IsT3CodeManaged, "T3 ACP agy must be classified as T3-managed");
+        Assert(snap.StandaloneAgyCount == 2, $"expected 2 standalone agy processes, got {snap.StandaloneAgyCount}");
+        Assert(snap.T3CodeInstances.Count == 1 && snap.T3CodeInstances[0].RootPid == 71472,
+            $"expected 1 root T3 Code instance (71472), got {snap.T3CodeInstances.Count}");
+        Assert(snap.RestartableT3CodePaths.SequenceEqual([t3Exe]), "restartable path mismatch");
+        Assert(snap.T3CodeRelatedPids.Contains(71472) && snap.T3CodeRelatedPids.Contains(8572) &&
+               snap.T3CodeRelatedPids.Contains(38400) && snap.T3CodeRelatedPids.Contains(20252) &&
+               snap.T3CodeRelatedPids.Contains(66256),
+            "T3CodeRelatedPids must include all T3 Code processes, resource monitor, and T3-managed agy.exe");
+        Assert(!snap.T3CodeRelatedPids.Contains(47432) && !snap.T3CodeRelatedPids.Contains(55736) && !snap.T3CodeRelatedPids.Contains(selfPid),
+            "T3CodeRelatedPids must never include standalone agy.exe or selfPid");
+
+        // 4. ForceRestartT3CodeAsync: kills only T3-related PIDs, waits for exit, relaunches root exe once.
+        var alive = new HashSet<int>(fullTree.Select(p => p.Pid));
+        var killed = new List<int>();
+        var launched = new List<string>();
+        var runtime = new ProcessRuntimeService(
+            logger: null,
+            processEnumerator: () => fullTree.Where(p => alive.Contains(p.Pid)).ToList(),
+            killProcess: pid => { killed.Add(pid); alive.Remove(pid); },
+            isProcessAlive: pid => alive.Contains(pid),
+            launchExecutable: path => launched.Add(path),
+            delayAsync: (_, _) => Task.CompletedTask,
+            selfPid: selfPid);
+
+        var restart = await runtime.ForceRestartT3CodeAsync(snap);
+        Assert(restart.KilledCount == 6, $"expected 6 killed T3-related PIDs, got {restart.KilledCount}");
+        Assert(killed.Contains(71472) && killed.Contains(20252) && killed.Contains(38400) && killed.Contains(66256),
+            "all T3 Code processes and T3 agy.exe must be killed");
+        Assert(!killed.Contains(47432) && !killed.Contains(55736) && !killed.Contains(selfPid),
+            "standalone agy.exe and selfPid must not be killed");
+        Assert(launched.Count == 1 && launched[0] == t3Exe, $"expected T3 Code relaunched once at {t3Exe}");
+
+        // 5. Missing executable path fails cleanly with t3_path_unavailable and kills nothing.
+        var noPathKilled = 0;
+        var noPathRuntime = new ProcessRuntimeService(
+            logger: null,
+            processEnumerator: () => [new RawProcessEntry(71472, 19496, "T3 Code (Nightly).exe", null, t0)],
+            killProcess: _ => noPathKilled++,
+            isProcessAlive: _ => false,
+            launchExecutable: _ => { },
+            delayAsync: (_, _) => Task.CompletedTask,
+            selfPid: selfPid);
+        var threwUnavailable = false;
+        try { await noPathRuntime.ForceRestartT3CodeAsync(); }
+        catch (DomainException ex) when (ex.Code == "t3_path_unavailable") { threwUnavailable = true; }
+        Assert(threwUnavailable && noPathKilled == 0, "missing T3 Code path must throw t3_path_unavailable without killing anything");
+
+        // 6. Live read-only Windows Toolhelp32 enumeration sanity check (never kills anything).
+        var liveRaw = ProcessRuntimeService.EnumerateWindowsProcesses();
+        Assert(liveRaw.Count > 0 && liveRaw.Any(p => p.Pid == Environment.ProcessId),
+            "live Windows process enumeration must include the current test process");
+        var liveSnap = new ProcessRuntimeService().Inspect();
+        Assert(liveSnap.AgyProcesses.All(p => p.Pid > 0) && !liveSnap.T3CodeRelatedPids.Contains(Environment.ProcessId),
+            "live Inspect() must produce valid PIDs and never target self");
     }
 
     private sealed class FakeSlot : ICredentialSlot
