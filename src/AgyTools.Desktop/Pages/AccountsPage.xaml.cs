@@ -166,17 +166,31 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
         _autoTimer.Start();
 
-        // Cache-first startup (matching CodexTools): display cached quotas immediately;
-        // only refresh accounts whose cache is missing or expired.
-        if (HasAnyExpiredCache())
+        // Shared auto-refresh gate (P2-02): respects AutoRefreshEnabled AND window visibility (--tray).
+        var prefs = _store.ReadSnapshot().Preferences;
+        var (winVisible, winMinimized) = GetWindowVisibility();
+        if (AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+                prefs.AutoRefreshEnabled, winVisible, winMinimized, _busy, HasAnyExpiredCache()))
         {
             await RefreshRoundAsync(force: false, automatic: true);
         }
         else
         {
             ScheduleFromCache();
-            _setHostStatus("已就绪 · 已显示本地缓存，过期后自动刷新");
+            RenderView();
+            _setHostStatus(!prefs.AutoRefreshEnabled
+                ? "自动刷新已关闭 · 点击「刷新额度」手动更新"
+                : (!winVisible || winMinimized)
+                    ? "托盘驻留中 · 打开窗口后自动更新过期缓存"
+                    : "已就绪 · 已显示本地缓存，过期后自动刷新");
         }
+    }
+
+    private (bool Visible, bool Minimized) GetWindowVisibility()
+    {
+        var win = _ownerWindow();
+        if (win is null) return (false, false);
+        return (win.IsVisible, win.WindowState == WindowState.Minimized);
     }
 
     public void CancelOperations()
@@ -187,10 +201,15 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     public void OnWindowShown()
     {
-        if (_smoke || _busy) return;
+        if (_smoke) return;
         var prefs = _store.ReadSnapshot().Preferences;
-        if (prefs.AutoRefreshEnabled && _consecutiveFailures == 0 && HasAnyExpiredCache())
+        var (winVisible, winMinimized) = GetWindowVisibility();
+        if (AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+                prefs.AutoRefreshEnabled, winVisible, winMinimized, _busy, HasAnyExpiredCache(),
+                isDue: true, consecutiveFailures: _consecutiveFailures, allowRetryOnFailure: false))
+        {
             _ = RefreshRoundAsync(force: false, automatic: true);
+        }
     }
 
     public void OnWindowHidden()
@@ -304,8 +323,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private async Task OnAutoTickAsync()
     {
         if (_smoke) return;
-        var win = _ownerWindow();
-        if (win is null || !win.IsVisible || win.WindowState == WindowState.Minimized) return;
+        var (winVisible, winMinimized) = GetWindowVisibility();
+        if (!winVisible || winMinimized) return;
 
         var prefs = _store.ReadSnapshot().Preferences;
         var lifetime = TimeSpan.FromMinutes(Math.Clamp(prefs.AutoRefreshMinutes, 2, 60));
@@ -313,7 +332,12 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             card.RefreshTimeDisplay(lifetime, prefs.AutoRefreshEnabled);
         UpdateScheduleStatusText(prefs);
 
-        if (_busy || !prefs.AutoRefreshEnabled || DateTimeOffset.UtcNow < _nextAutoDue) return;
+        if (!AutoRefreshPolicy.ShouldStartAutomaticRefresh(
+                prefs.AutoRefreshEnabled, winVisible, winMinimized, _busy,
+                hasExpiredCache: true, isDue: DateTimeOffset.UtcNow >= _nextAutoDue))
+        {
+            return;
+        }
         if (HasAnyExpiredCache())
             await RefreshRoundAsync(force: false, automatic: true);
         else
@@ -1065,9 +1089,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             return;
         try
         {
-            // Unified removal: remove both login profile and local account record together (matching CodexTools)
-            try { _profiles.ForgetProfile(email); } catch { }
-            _store.RemoveAccount(email);
+            // P1-04: Share unified removal with CLI; surface file deletion errors honestly.
+            _profiles.RemoveAccountComplete(email);
             _cardErrors.Remove(email);
             _cardVerifyUrls.Remove(email);
             _setHostStatus($"已移除 {email}。");

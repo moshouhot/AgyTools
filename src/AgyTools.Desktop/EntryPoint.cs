@@ -38,8 +38,9 @@ internal static class EntryPoint
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--state-dir") { i++; continue; }
-            if (args[i].StartsWith('-')) continue;
-            return CliRunner.Commands.Contains(args[i]);
+            if (args[i] == "--live") continue;
+            // Any other positional command or unknown flag routes to CLI so typos exit 2 cleanly instead of opening GUI.
+            return true;
         }
         return false;
     }

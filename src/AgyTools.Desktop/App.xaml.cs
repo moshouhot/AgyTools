@@ -61,14 +61,16 @@ public partial class App : System.Windows.Application
         {
             _logger = new SafeLogger(paths.LogsDirectory);
             var store = new StateStore(paths);
+            var cli = new AgyCliService();
+            var slot = new WindowsCredentialSlot();
+            var profiles = new ProfileService(store, cli, slot, _logger);
+            try { LegacyPythonMigrationService.MigrateIfNeeded(store, profiles, _logger); }
+            catch (Exception ex) { _logger.Warn($"legacy migration skipped: {ex.Message}"); }
             if (store.ReadSnapshot().Preferences.StartWithWindows)
             {
                 try { StartupRegistration.SetEnabled(true); }
                 catch (Exception ex) { _logger.Warn($"startup sync skipped: {ex.Message}"); }
             }
-            var cli = new AgyCliService();
-            var slot = new WindowsCredentialSlot();
-            var profiles = new ProfileService(store, cli, slot, _logger);
             var transfer = new TransferService(store, profiles);
             var updater = new UpdaterService(store, cli, _logger);
             var notify = new NotificationService(store);
