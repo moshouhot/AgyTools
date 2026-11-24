@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>AgyTools.SmokeTests</RootNamespace>
+    <AssemblyName>AgyTools.SmokeTests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/AgyTools.Core/AgyTools.Core.csproj" />
+    <ProjectReference Include="../../src/AgyTools.Cli/AgyTools.Cli.csproj" />
+  </ItemGroup>
+</Project>
