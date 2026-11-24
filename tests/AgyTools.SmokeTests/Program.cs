@@ -436,6 +436,7 @@ internal static class Program
             ["terminationReason"] = "NO_TOOL_CALL",
             ["fullyIdle"] = true,
             ["continuationActive"] = false,
+            ["sessionId"] = "sess-1",
             ["executionNum"] = 1,
             ["transcriptPath"] = txFile,
             ["lastUserInput"] = "SECRET_PROMPT",
@@ -454,14 +455,40 @@ internal static class Program
                sentCount == 1,
             "P2-01 delayed replay after transcript growth must NOT duplicate-notify");
 
-        // P2-01: Distinct real Turn 2 (executionNum=2) sends cleanly once
+        // P2-01: Distinct real Turn 2 in same session (executionNum=2) sends cleanly once
         var evtTurn2 = (JsonObject)evt.DeepClone();
         evtTurn2["executionNum"] = 2;
         var r3 = await svcOk.HandleStopAsync(evtTurn2, send: true);
         Assert(r3["status"]?.GetValue<string>() == "sent" && r3["message_id"]?.GetValue<long>() == 555L && sentCount == 2,
             "P2-01 distinct turn 2 should send once");
 
-        // P2-01: Event lacking any stable turn identity (no executionNum/turnId/timestamp) is preview-only, NEVER auto-sends
+        // P2-C: Resumed conversation with new sessionId and executionNum=1 MUST NOT be dropped (no 漏发)!
+        var evtResumed = (JsonObject)evt.DeepClone();
+        evtResumed["sessionId"] = "sess-2";
+        evtResumed["executionNum"] = 1;
+        var rResumed = await svcOk.HandleStopAsync(evtResumed, send: true);
+        Assert(rResumed["status"]?.GetValue<string>() == "sent" && sentCount == 3,
+            "P2-C resumed session with executionNum=1 must not collide or drop notification");
+
+        // P2-C: Bare executionNum WITHOUT sessionId/turnId/timestamp cannot prove uniqueness across resume -> preview_only!
+        var evtBareExec = new JsonObject
+        {
+            ["conversationId"] = DemoCid,
+            ["terminationReason"] = "NO_TOOL_CALL",
+            ["fullyIdle"] = true,
+            ["executionNum"] = 1,
+            ["transcriptPath"] = txFile,
+        };
+        var rBareSend = await svcOk.HandleStopAsync(evtBareExec, send: true);
+        Assert(rBareSend["status"]?.GetValue<string>() == "ignored" &&
+               rBareSend["reason"]?.GetValue<string>() == "unstable_turn_key" &&
+               sentCount == 3,
+            "P2-C bare executionNum must not auto-send (would risk collision on conversation resume)");
+        var rBarePreview = await svcOk.HandleStopAsync(evtBareExec, send: false);
+        Assert(rBarePreview["status"]?.GetValue<string>() == "preview_only",
+            "P2-C bare executionNum should return preview_only in preview mode");
+
+        // P2-01: Event lacking any stable turn identity is preview-only, NEVER auto-sends
         var evtUnstable = new JsonObject
         {
             ["conversationId"] = DemoCid,
@@ -472,7 +499,7 @@ internal static class Program
         var rUnstableSend = await svcOk.HandleStopAsync(evtUnstable, send: true);
         Assert(rUnstableSend["status"]?.GetValue<string>() == "ignored" &&
                rUnstableSend["reason"]?.GetValue<string>() == "unstable_turn_key" &&
-               sentCount == 2,
+               sentCount == 3,
             "P2-01 unstable turn key must never auto-send");
         var rUnstablePreview = await svcOk.HandleStopAsync(evtUnstable, send: false);
         Assert(rUnstablePreview["status"]?.GetValue<string>() == "preview_only",
@@ -562,6 +589,16 @@ internal static class Program
         Assert(rcMissingVal == 2 && errMissingVal.StartsWith("invalid_arguments:") && cli.Calls == 0,
             "P1-03 missing option value must exit 2 without invoking AGY");
 
+        // P2-B: Global --state-dir MUST NOT swallow a following option flag (--version, --help, --tray)
+        foreach (var badFlag in new[] { "--version", "--help", "--tray" })
+        {
+            var swO = new StringWriter();
+            var swE = new StringWriter();
+            var rcBadDir = await CliRunner.RunAsync(["--state-dir", badFlag], swO, swE, new StringReader(""), cli, slot);
+            Assert(rcBadDir == 2 && swE.ToString().StartsWith("invalid_arguments:"),
+                $"P2-B --state-dir {badFlag} must exit 2 instead of swallowing flag");
+        }
+
         // Valid refresh-usage paths continue working
         var (rcRefDef, outRefDef, _) = await Exec(["refresh-usage"]);
         Assert(rcRefDef == 0 && JsonNode.Parse(outRefDef)!["email"]!.GetValue<string>() == EmailA && cli.Calls == 1,
@@ -570,15 +607,34 @@ internal static class Program
         Assert(rcRefEmail == 0 && JsonNode.Parse(outRefEmail)!["email"]!.GetValue<string>() == EmailA,
             "valid --email refresh-usage failed");
 
-        // P1-04: CLI account-remove MUST delete account, quota cache, AND active+previous plaintext login files, while keeping live slot untouched!
-        // Create a second generation so both active AND previous files exist on disk.
+        // P1-04 + P1-C: Deletion failure when previous file is locked MUST roll back active file cleanly (never losing active login!)
         var jsonV2 = Path.Combine(root, "a-v2.json");
         AtomicFiles.WriteJsonAtomic(jsonV2, Sample(EmailA, gen: 2));
         var (rcImp2, _, _) = await Exec(["accounts-import", jsonV2]);
         Assert(rcImp2 == 0, "importing gen2 profile failed");
-        var loginsBefore = Directory.GetFiles(Path.Combine(stateDir, "logins"), "*.json");
+        var loginsDir = Path.Combine(stateDir, "logins");
+        var loginsBefore = Directory.GetFiles(loginsDir, "*.json");
         Assert(loginsBefore.Length == 2, "expected active + previous login files before account-remove");
 
+        var stSnap = new StateStore(new AppPaths(stateDir)).ReadSnapshot();
+        var prevIdent = stSnap.Profiles[EmailA].Previous!;
+        var prevFilePath = Path.Combine(loginsDir, prevIdent + ".json");
+        using (var lockStream = new FileStream(prevFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var (rcLockedRem, _, errLockedRem) = await Exec(["account-remove", EmailA]);
+            Assert(rcLockedRem == 1 && errLockedRem.StartsWith("profile_io:"),
+                "P1-C locked previous file must fail honestly with profile_io");
+        }
+        // Verify Active profile was rolled back and is STILL readable & intact after failed removal!
+        var checkStore = new StateStore(new AppPaths(stateDir));
+        using var checkLog = new SafeLogger(checkStore.Paths.LogsDirectory);
+        var checkProf = new ProfileService(checkStore, cli, slot, checkLog);
+        Assert(checkProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)),
+            "P1-C active managed login must remain 100% intact after failed removal rollback");
+        Assert(Directory.GetFiles(loginsDir, "*.json").Length == 2,
+            "P1-C both login files must remain intact after rollback");
+
+        // Once unlocked, account-remove cleanly deletes BOTH files + index while leaving live slot untouched!
         var slotBeforeRemove = slot.Get();
         var (rcRem, outRem, _) = await Exec(["account-remove", EmailA]);
         Assert(rcRem == 0, "cli account-remove failed");
@@ -589,7 +645,7 @@ internal static class Program
         Assert(rcAccAfter == 0 && JsonNode.Parse(outAccAfter)!["accounts"]!.AsArray().Count == 0, "P1-04 accounts list not cleared");
         var (rcProfAfter, outProfAfter, _) = await Exec(["profile-list"]);
         Assert(rcProfAfter == 0 && JsonNode.Parse(outProfAfter)!["profiles"]!.AsArray().Count == 0, "P1-04 profile-list still contained removed account");
-        Assert(Directory.GetFiles(Path.Combine(stateDir, "logins"), "*.json").Length == 0, "P1-04 plaintext login files remained on disk");
+        Assert(Directory.GetFiles(loginsDir, "*.json").Length == 0, "P1-04 plaintext login files remained on disk");
         Assert(slot.Get()!.Equals(slotBeforeRemove), "P1-04 live system credential must remain untouched");
     }
 
@@ -633,6 +689,8 @@ internal static class Program
         WriteDpapiFile(prevA, Sample(EmailA, gen: 1));
         WriteDpapiFile(activeA, Sample(EmailA, gen: 2));
         AtomicFiles.WriteJsonAtomic(Path.Combine(pyLogins, activeB + ".json"), Sample(EmailB, gen: 1));
+        // P2-A: Python stores manually selected agy.exe path in agy-path.txt
+        File.WriteAllText(Path.Combine(pyDir, "agy-path.txt"), @"C:\CustomAgy\bin\agy.exe" + "\n");
 
         var snapAJson = JsonSerializer.Serialize(new QuotaSnapshot
         {
@@ -679,15 +737,29 @@ internal static class Program
             "P1-01 active + previous profiles must both migrate");
         Assert(File.Exists(dbPath), "P1-01 original prototype.sqlite3 must remain intact");
 
-        // Case 2: Separate C# store directory migrating via explicit repeatable migrate-legacy
+        // Case 2: P1-A locked profile does NOT mark migration complete; unlocking allows automatic backfill!
         var csDir = Path.Combine(root, "cs-store-migrated");
         var csPaths = new AppPaths(csDir, legacyPythonDirectory: pyDir);
         var csStore = new StateStore(csPaths);
         using var csLog = new SafeLogger(csPaths.LogsDirectory);
         var csProf = new ProfileService(csStore, cli, slot, csLog);
-        var m1 = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog);
-        Assert(m1.Migrated && m1.AccountsAdded == 2 && m1.ProfilesAdded == 2 && m1.PreviousProfilesAdded == 1 && m1.BindingsAdded == 1,
-            "P1-01 explicit migration counts mismatch");
+
+        var lockedActivePath = Path.Combine(pyLogins, activeA + ".json");
+        using (var holdLock = new FileStream(lockedActivePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var mPartial = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog, markDefaultMigrated: true);
+            Assert(mPartial.Migrated && !mPartial.Completed && mPartial.ProfilesFailed == 1 && mPartial.ProfilesAdded == 1,
+                "P1-A partial migration with 1 locked profile must report Completed=false and ProfilesFailed=1");
+            Assert(!csStore.ReadSnapshot().Preferences.LegacyPythonMigrated,
+                "P1-A LegacyPythonMigrated must stay false while any profile failed to migrate");
+        }
+
+        // Now unlocked: re-running migration backfills EmailA (both active + previous) and marks Completed=true!
+        var mDone = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog, markDefaultMigrated: true);
+        Assert(mDone.Completed && mDone.ProfilesFailed == 0 && mDone.ProfilesAdded == 1 && mDone.PreviousProfilesAdded == 1,
+            "P1-A retry after unlock must backfill missed active + previous profiles");
+        Assert(csStore.ReadSnapshot().Preferences.LegacyPythonMigrated,
+            "P1-A LegacyPythonMigrated must become true once all profiles succeed");
         Assert(!csProf.IsProtectedOnDisk(EmailA) && csProf.Load(EmailA).Equals(Sample(EmailA, gen: 2)),
             "P1-01 migrated active profile must be raw plaintext and match gen 2");
         Assert(!csProf.IsProtectedOnDisk(EmailA, previous: true) && csProf.Load(EmailA, previous: true).Equals(Sample(EmailA, gen: 1)),
@@ -695,11 +767,18 @@ internal static class Program
         var prefs = csStore.ReadSnapshot().Preferences;
         Assert(prefs.MinimizeToTray && prefs.AutoRefreshMinutes == 12 && prefs.OrderMode == "current_first" && prefs.TelegramEnabled,
             "P1-01 migrated settings mismatch");
+        Assert(prefs.SelectedCliPath == @"C:\CustomAgy\bin\agy.exe",
+            "P2-A legacy agy-path.txt must be migrated to SelectedCliPath");
 
-        // Repeatability / idempotency check
-        var m2 = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog);
-        Assert(m2.AccountsAdded == 0 && m2.ProfilesAdded == 0 && m2.BindingsAdded == 0,
-            "P1-01 repeated migration must be idempotent");
+        // Case 3: P1-B explicitly removed account MUST NOT be resurrected when migration is re-run!
+        csProf.RemoveAccountComplete(EmailB);
+        var mAfterRemove = LegacyPythonMigrationService.MigrateFromDirectory(pyDir, csStore, csProf, csLog, markDefaultMigrated: true);
+        Assert(mAfterRemove.Completed && mAfterRemove.AccountsAdded == 0 && mAfterRemove.ProfilesAdded == 0 && mAfterRemove.ProfilesFailed == 0,
+            "P1-B repeated migration must not resurrect removed account or mark it failed");
+        Assert(!csStore.ListAccounts().Any(a => a.Email.Equals(EmailB, StringComparison.OrdinalIgnoreCase)),
+            "P1-B removed account was resurrected in accounts list");
+        Assert(!csProf.ListProfilesWithPreviousFlag().ContainsKey(EmailB),
+            "P1-B removed account profile was resurrected in profiles list");
     }
 
     private static Task TestAutoRefreshPolicyAsync()

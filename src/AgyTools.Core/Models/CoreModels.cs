@@ -16,7 +16,7 @@ public class DomainException : Exception
 
 public static class AppConstants
 {
-    public const string Version = "1.2.0";
+    public const string Version = "1.2.1";
     public const string CredentialTarget = "gemini:antigravity";
     public const string WindowsLoginFormat = "agytools.windows-login.v1";
     public const string DpapiProfileFormat = "agytools.dpapi-profile.v1";
