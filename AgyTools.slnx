@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AgyTools.Core/AgyTools.Core.csproj" />
+    <Project Path="src/AgyTools.Cli/AgyTools.Cli.csproj" />
+    <Project Path="src/AgyTools.Desktop/AgyTools.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AgyTools.SmokeTests/AgyTools.SmokeTests.csproj" />
+  </Folder>
+</Solution>

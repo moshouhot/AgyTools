@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <RootNamespace>AgyTools.Core</RootNamespace>
+    <AssemblyName>AgyTools.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

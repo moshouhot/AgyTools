@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <RootNamespace>AgyTools.Cli</RootNamespace>
+    <AssemblyName>AgyTools.Cli</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../AgyTools.Core/AgyTools.Core.csproj" />
+  </ItemGroup>
+</Project>
