@@ -19,7 +19,8 @@ public sealed record RefreshBatchReport(
     int Updated,
     int Failed,
     int Skipped,
-    bool Cancelled);
+    bool Cancelled,
+    string? AbortedReason = null);
 
 public sealed record AccountRemovalResult(
     string Email,
@@ -765,6 +766,7 @@ public sealed partial class ProfileService
     {
         var results = new List<RefreshItemResult>();
         var cancelled = false;
+        string? abortedReason = null;
         var limiter = interval ?? new QueryInterval(_store);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -812,6 +814,13 @@ public sealed partial class ProfileService
 
             results.Add(item with { VerificationUrl = null });
             onResult?.Invoke(item);
+
+            // Circuit-breaker: stop hammering remaining accounts on request rate-limit or network outage.
+            if (item.Error is "usage_rate_limited" or "usage_network")
+            {
+                abortedReason = item.Error;
+                break;
+            }
         }
 
         return new RefreshBatchReport(
@@ -819,7 +828,8 @@ public sealed partial class ProfileService
             results.Count(r => r.Status == "updated"),
             results.Count(r => r.Status == "error"),
             results.Count(r => r.Status == "skipped"),
-            cancelled);
+            cancelled,
+            abortedReason);
     }
 
     public RecoveryNotice? InspectRecovery(bool checkLiveSlot = false)

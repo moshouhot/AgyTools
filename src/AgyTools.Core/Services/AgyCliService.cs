@@ -66,6 +66,9 @@ public sealed partial class AgyCliService : IAgyCliService
     [GeneratedRegex(@"proxyconnect|dial tcp|network is unreachable|connection refused|deadline exceeded|timed? ?out|failed to connect|no such host", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NetworkErrorRegex();
 
+    [GeneratedRegex(@"\b429\b|rate[ _-]?limit|too many requests|resource_exhausted", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex RateLimitErrorRegex();
+
     [GeneratedRegex(@"Eligibility check failed:.*not eligible for Antigravity", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex EligibilityRegex();
 
@@ -254,6 +257,8 @@ public sealed partial class AgyCliService : IAgyCliService
             }
             return ("usage_ineligible", null);
         }
+        if (RateLimitErrorRegex().IsMatch(diagnostic ?? string.Empty))
+            return ("usage_rate_limited", null);
         return (isNetwork ? "usage_network" : exitCode == 0 ? "usage_format" : "usage_failed", null);
     }
 
@@ -326,8 +331,13 @@ public sealed partial class AgyCliService : IAgyCliService
             if (SignedOutRegex().IsMatch(stderr))
                 throw new DomainException("agy_sign_in_required", "The CLI needs an official sign-in.");
             var isNetwork = NetworkErrorRegex().IsMatch(stderr);
+            var isRateLimited = RateLimitErrorRegex().IsMatch(stderr) || RateLimitErrorRegex().IsMatch(logs);
             if (string.IsNullOrEmpty(email))
-                throw new DomainException(isNetwork ? "usage_network" : "usage_identity_unconfirmed", "The quota result could not be bound to a verified account.");
+                throw new DomainException(
+                    isRateLimited ? "usage_rate_limited" : isNetwork ? "usage_network" : "usage_identity_unconfirmed",
+                    isRateLimited
+                        ? "The AGY service rate-limited requests; cooling down."
+                        : "The quota result could not be bound to a verified account.");
 
             LoginProfilePayload? renewed = null;
             if (payload is not null && credPath is not null)

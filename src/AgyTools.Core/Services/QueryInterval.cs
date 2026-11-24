@@ -3,11 +3,13 @@ using AgyTools.Core.Models;
 namespace AgyTools.Core.Services;
 
 /// <summary>
-/// Serializes AGY quota queries and enforces a minimum 15-second gap after completion
-/// (including failures), optionally coordinated across processes via StateStore.
+/// Serializes AGY quota queries and enforces a minimum gap after completion
+/// (default 5s, including failures), optionally coordinated across processes via StateStore.
 /// </summary>
 public sealed class QueryInterval
 {
+    public const double DefaultGapSeconds = 5.0;
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly StateStore? _store;
     private readonly Func<double> _monotonic;
@@ -18,7 +20,7 @@ public sealed class QueryInterval
 
     public QueryInterval(
         StateStore? store = null,
-        double gapSeconds = 15.0,
+        double gapSeconds = DefaultGapSeconds,
         Func<double>? monotonicClock = null,
         Func<double>? wallUnixClock = null,
         Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
@@ -119,5 +121,49 @@ public static class AutoRefreshPolicy
         if (!allowRetryOnFailure && consecutiveFailures > 0) return false;
         if (!isDue) return false;
         return hasExpiredCache;
+    }
+}
+
+/// <summary>
+/// CodexTools-aligned quota cache freshness policy:
+/// a snapshot expires at the earlier of (CapturedAt + lifetime) and
+/// (earliest pending bucket ResetTime &gt; CapturedAt) + ResetBuffer so windows that just reset refresh promptly.
+/// </summary>
+public static class QuotaCachePolicy
+{
+    public static readonly TimeSpan ResetBuffer = TimeSpan.FromSeconds(15);
+
+    public static DateTimeOffset? GetSnapshotDueUtc(QuotaSnapshot? snapshot, TimeSpan lifetime)
+    {
+        if (snapshot is null || snapshot.Quota.Count == 0 || string.IsNullOrWhiteSpace(snapshot.CapturedAt))
+            return null;
+        if (!DateTimeOffset.TryParse(snapshot.CapturedAt, out var captured))
+            return null;
+
+        var normalDue = captured + lifetime;
+        DateTimeOffset? earliestReset = null;
+        foreach (var bucket in snapshot.Quota.Values)
+        {
+            if (bucket.Disabled || string.IsNullOrWhiteSpace(bucket.ResetTime)) continue;
+            if (!DateTimeOffset.TryParse(bucket.ResetTime, out var reset)) continue;
+            // Ignore placeholder epoch timestamps (e.g. 1970-01-01) or resets already elapsed before capture.
+            if (reset <= captured) continue;
+            if (earliestReset is null || reset < earliestReset.Value)
+                earliestReset = reset;
+        }
+
+        if (earliestReset.HasValue)
+        {
+            var resetDue = earliestReset.Value + ResetBuffer;
+            if (resetDue < normalDue)
+                return resetDue;
+        }
+        return normalDue;
+    }
+
+    public static bool IsSnapshotFresh(QuotaSnapshot? snapshot, DateTimeOffset now, TimeSpan lifetime)
+    {
+        var due = GetSnapshotDueUtc(snapshot, lifetime);
+        return due.HasValue && now < due.Value;
     }
 }

@@ -37,6 +37,7 @@ internal static class Program
             await Run("English AI CLI contract, strict arg validation (P1-03) & unified removal (P1-04)", () => TestCliContractAsync(root));
             await Run("Legacy Python SQLite migration (P1-01: accounts, active+previous logins, bindings, settings)", () => TestLegacyPythonMigrationAsync(root));
             await Run("AutoRefreshPolicy visibility & toggle gate (P2-02)", TestAutoRefreshPolicyAsync);
+            await Run("QuotaCachePolicy reset-aware expiry, 5s default gap & batch circuit-breaker (v1.2.4)", () => TestRefreshTimingPolicyAsync(root));
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
             return 0;
@@ -136,6 +137,8 @@ internal static class Program
             "Eligibility check failed: not eligible for Antigravity. Verify your account: https://accounts.google.com/v3/signin/continue?x=1",
             false, 1);
         Assert(qErr == "usage_verification_required" && vUrl == "https://accounts.google.com/v3/signin/continue?x=1", "eligibility parse failed");
+        var (rlErr, _) = AgyCliService.ClassifyQuotaFailure("HTTP 429 RESOURCE_EXHAUSTED: Too Many Requests", false, 1);
+        Assert(rlErr == "usage_rate_limited", "rate limit error must classify as usage_rate_limited");
         Assert(!AgyCliService.IsAllowedVerificationUrl("https://evil.example/verify"), "evil URL must be rejected");
         Assert(AgyCliService.IsAllowedAuthorizationUrl("https://accounts.google.com/o/oauth2/auth?client_id=1"), "valid oauth url");
         Assert(!AgyCliService.IsAllowedAuthorizationUrl("https://accounts.google.com.evil/o/oauth2/auth?a=1"), "evil oauth url");
@@ -1053,6 +1056,65 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    private static async Task TestRefreshTimingPolicyAsync(string root)
+    {
+        // Defaults: 15-minute cache lifetime & 5-second query interval gap
+        Assert(new AppPreferences().AutoRefreshMinutes == 15, "default AutoRefreshMinutes should be 15");
+        Assert(Math.Abs(new QueryInterval().GapSeconds - 5.0) < 0.001, "default QueryInterval gap should be 5s");
+
+        // QuotaCachePolicy: earliest pending ResetTime (> CapturedAt) + 15s expires cache early!
+        var t0 = new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
+        var lifetime = TimeSpan.FromMinutes(15);
+        var snapPendingReset = new QuotaSnapshot
+        {
+            CapturedAt = t0.ToString("O"),
+            Quota = new()
+            {
+                ["gemini-5h"] = new() { RemainingFraction = 0.2, ResetTime = t0.AddMinutes(3).ToString("O") },
+                ["gemini-weekly"] = new() { RemainingFraction = 0.8, ResetTime = t0.AddDays(4).ToString("O") },
+                // Placeholder epoch timestamp (<= CapturedAt) must be ignored and NOT cause immediate expiry!
+                ["3p-weekly"] = new() { RemainingFraction = 1.0, ResetTime = "1970-01-01T00:00:00Z" },
+            },
+        };
+        var due = QuotaCachePolicy.GetSnapshotDueUtc(snapPendingReset, lifetime);
+        Assert(due == t0.AddMinutes(3).AddSeconds(15), "pending reset_time must pull due time forward to reset + 15s");
+        Assert(QuotaCachePolicy.IsSnapshotFresh(snapPendingReset, t0.AddMinutes(3).AddSeconds(10), lifetime),
+            "cache must stay fresh before reset_time + buffer");
+        Assert(!QuotaCachePolicy.IsSnapshotFresh(snapPendingReset, t0.AddMinutes(3).AddSeconds(16), lifetime),
+            "cache must expire immediately after reset_time + buffer");
+
+        // Snapshot with only far-future or placeholder/past reset times uses normal 15-minute lifetime
+        var snapNormal = new QuotaSnapshot
+        {
+            CapturedAt = t0.ToString("O"),
+            Quota = new()
+            {
+                ["gemini-weekly"] = new() { RemainingFraction = 0.9, ResetTime = t0.AddDays(5).ToString("O") },
+                ["3p-5h"] = new() { RemainingFraction = 1.0, ResetTime = "1970-01-01T00:00:00Z" },
+                ["disabled-bucket"] = new() { Disabled = true, ResetTime = t0.AddSeconds(30).ToString("O") },
+            },
+        };
+        Assert(QuotaCachePolicy.GetSnapshotDueUtc(snapNormal, lifetime) == t0.AddMinutes(15),
+            "epoch/past/disabled reset_time must not shorten normal cache lifetime");
+        Assert(QuotaCachePolicy.IsSnapshotFresh(snapNormal, t0.AddMinutes(14), lifetime),
+            "normal cache must stay fresh until lifetime");
+
+        // Batch refresh circuit-breaker: stops immediately on usage_rate_limited without querying remaining accounts!
+        var cbDir = Path.Combine(root, "cb-state");
+        var cbStore = new StateStore(new AppPaths(cbDir));
+        using var cbLog = new SafeLogger(cbStore.Paths.LogsDirectory);
+        var cbSlot = new FakeSlot(null);
+        var cbCli = new FakeCli(cbSlot) { ForceProfileErrorCode = "usage_rate_limited" };
+        var cbProf = new ProfileService(cbStore, cbCli, cbSlot, cbLog);
+        cbProf.SaveProfile(Sample(EmailA), imported: true);
+        cbProf.SaveProfile(Sample(EmailB), imported: true);
+        cbProf.SaveProfile(Sample(EmailC), imported: true);
+        var fastInterval = new QueryInterval(gapSeconds: 0.0, delayAsync: (_, _) => Task.CompletedTask);
+        var report = await cbProf.RefreshManyAsync([EmailA, EmailB, EmailC], fastInterval);
+        Assert(report.AbortedReason == "usage_rate_limited" && report.Results.Count == 1 && cbCli.ProfileCalls == 1,
+            $"circuit-breaker must abort after 1 rate-limited account (got results={report.Results.Count}, calls={cbCli.ProfileCalls})");
+    }
+
     private sealed class FakeSlot : ICredentialSlot
     {
         private WindowsCredentialData? _val;
@@ -1071,11 +1133,14 @@ internal static class Program
     {
         private readonly FakeSlot _slot;
         public string? ForceWrongEmail { get; set; }
+        public string? ForceProfileErrorCode { get; set; }
         public int? FailAfterCalls { get; set; }
         public Action? OnQueryDefault { get; set; }
         private int _calls;
+        private int _profileCalls;
         public int Calls => _calls;
-        public void ResetCalls() => _calls = 0;
+        public int ProfileCalls => _profileCalls;
+        public void ResetCalls() { _calls = 0; _profileCalls = 0; }
 
         public FakeCli(FakeSlot slot) => _slot = slot;
         public string LocateAgy(string? selectedPath = null) => @"C:\agy.exe";
@@ -1109,8 +1174,12 @@ internal static class Program
         }
 
         public Task<(QueryObservation Observation, LoginProfilePayload Renewed)> QueryProfileAsync(
-            LoginProfilePayload payload, string? selectedPath = null, StateStore? store = null, CancellationToken ct = default) =>
-            Task.FromResult((new QueryObservation
+            LoginProfilePayload payload, string? selectedPath = null, StateStore? store = null, CancellationToken ct = default)
+        {
+            _profileCalls++;
+            if (!string.IsNullOrEmpty(ForceProfileErrorCode))
+                throw new DomainException(ForceProfileErrorCode, "Simulated profile error");
+            return Task.FromResult((new QueryObservation
             {
                 Email = payload.Email,
                 CliVersion = "1.5.15",
@@ -1121,6 +1190,7 @@ internal static class Program
                     Quota = new() { ["gemini-weekly"] = new QuotaBucket { RemainingFraction = 0.65 } },
                 },
             }, payload));
+        }
 
         public Task<(QueryObservation Observation, LoginProfilePayload Payload)> QueryNewLoginAsync(
             WindowsCredentialData windows, string? selectedPath = null, StateStore? store = null, CancellationToken ct = default) =>
