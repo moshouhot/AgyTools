@@ -31,6 +31,17 @@ internal static class EntryPoint
     private static bool IsCli(string[] args)
     {
         if (args.Length == 0) return false;
+        // Validate --state-dir before checking GUI flags so "--state-dir --tray" or "--state-dir --version"
+        // routes to CliRunner and fails with exit code 2 instead of swallowing the flag as a path.
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--state-dir")
+            {
+                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith('-'))
+                    return true;
+                i++;
+            }
+        }
         if (args.Contains("--help", StringComparer.Ordinal) || args.Contains("-h", StringComparer.Ordinal) || args.Contains("--version", StringComparer.Ordinal))
             return true;
         foreach (var flag in GuiFlags)

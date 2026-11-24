@@ -231,9 +231,10 @@ public sealed class NotificationService
         ["sessionId", "session_id", "runId", "run_id"];
 
     /// <summary>
-    /// Computes an immutable event-bound turn key using only fields carried on the Stop event itself.
-    /// Never reads mutable live transcript file tail (which shifts as later turns append and would
-    /// cause delayed replays to duplicate-notify). Returns null when the event lacks a stable turn ID.
+    /// Computes an immutable, cross-resume-unique turn key using only fields carried on the Stop event itself.
+    /// Never reads mutable live transcript tail, and NEVER relies on bare `executionNum` alone (which Google's
+    /// Stop hook contract does not guarantee unique across resumed sessions of the same conversation).
+    /// Returns null when the event cannot reliably identify a unique turn (caller falls back to preview-only).
     /// </summary>
     public static string? ComputeTurnKey(JsonObject evt)
     {
@@ -244,6 +245,7 @@ public sealed class NotificationService
             if (!string.IsNullOrEmpty(s)) { sessionScope = s; break; }
         }
 
+        // Priority 1: Explicit globally/conversation-unique turn/execution/message/event ID
         foreach (var field in ExplicitTurnIdFields)
         {
             var val = evt[field]?.GetValue<string>()?.Trim();
@@ -251,13 +253,21 @@ public sealed class NotificationService
                 return sessionScope is not null ? $"session:{sessionScope}:id:{val}" : $"id:{val}";
         }
 
-        if (evt["executionNum"] is JsonValue ev && ev.TryGetValue<int>(out var execNum) && execNum >= 1)
-            return sessionScope is not null ? $"session:{sessionScope}:exec:{execNum}" : $"exec:{execNum}";
-
+        int? execNum = evt["executionNum"] is JsonValue ev && ev.TryGetValue<int>(out var n) && n >= 1 ? n : null;
         var ts = (evt["timestamp"]?.GetValue<string>() ?? evt["createdAt"]?.GetValue<string>())?.Trim();
-        if (!string.IsNullOrEmpty(ts))
-            return sessionScope is not null ? $"session:{sessionScope}:ts:{ts}" : $"ts:{ts}";
 
+        // Priority 2: Session-scoped executionNum (distinct across resumed sessions because sessionId/runId changes)
+        if (sessionScope is not null && execNum.HasValue)
+            return $"session:{sessionScope}:exec:{execNum.Value}";
+
+        // Priority 3: Immutable event creation timestamp (optionally paired with executionNum)
+        if (!string.IsNullOrEmpty(ts))
+        {
+            var core = execNum.HasValue ? $"ts:{ts}:exec:{execNum.Value}" : $"ts:{ts}";
+            return sessionScope is not null ? $"session:{sessionScope}:{core}" : core;
+        }
+
+        // Bare executionNum without sessionId/runId or timestamp can collide across resumed sessions -> preview-only!
         return null;
     }
 

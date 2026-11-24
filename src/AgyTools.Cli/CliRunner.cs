@@ -82,9 +82,14 @@ public static class CliRunner
                 }
                 if (a == "--state-dir")
                 {
-                    if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                    if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith('-'))
                     {
-                        stderr.WriteLine("invalid_arguments: --state-dir requires a directory path.");
+                        stderr.WriteLine("invalid_arguments: --state-dir requires a directory path (not an option flag).");
+                        return 2;
+                    }
+                    if (stateDir is not null)
+                    {
+                        stderr.WriteLine("invalid_arguments: Duplicate global option '--state-dir'.");
                         return 2;
                     }
                     stateDir = args[++i];
