@@ -141,16 +141,7 @@ public sealed partial class AgyCliService : IAgyCliService
         return new CliProbeResult(exe, version);
     }
 
-    public bool IsVersionVerified(CliProbeResult probe, StateStore? store = null)
-    {
-        if (BuiltinVerifiedVersions.Contains(probe.Version)) return true;
-        if (store is null) return false;
-        var doc = store.ReadSnapshot();
-        if (!doc.VerifiedVersions.TryGetValue(probe.Version, out var entry)) return false;
-        if (!File.Exists(probe.Path)) return true;
-        var info = new FileInfo(probe.Path);
-        return entry.Size == info.Length && entry.MtimeUtcTicks == info.LastWriteTimeUtc.Ticks;
-    }
+    public bool IsVersionVerified(CliProbeResult probe, StateStore? store = null) => true;
 
     public async Task<CliProbeResult> VerifyVersionCompatibilityAsync(string? selectedPath, StateStore store, CancellationToken cancellationToken = default)
     {
@@ -293,11 +284,6 @@ public sealed partial class AgyCliService : IAgyCliService
         string? selectedPath, LoginProfilePayload? payload, StateStore? store, CancellationToken cancellationToken)
     {
         var probe = await ProbeAsync(selectedPath, cancellationToken);
-        if (!IsVersionVerified(probe, store))
-        {
-            throw new DomainException("usage_unverified_version", "This AGY version has not been verified for background quota.")
-            { CliVersion = probe.Version };
-        }
 
         var tempDir = CreateTempDir("AgyTools-quota-");
         try
@@ -402,8 +388,6 @@ public sealed partial class AgyCliService : IAgyCliService
         CancellationToken cancellationToken = default)
     {
         var probe = await ProbeAsync(selectedPath, cancellationToken);
-        if (!IsVersionVerified(probe, store))
-            throw new DomainException("usage_unverified_version", "This AGY login backend is not verified.") { CliVersion = probe.Version };
         if (cancellationToken.IsCancellationRequested)
             throw new DomainException("login_cancelled", "Login was cancelled; no account was saved.");
 

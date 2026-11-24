@@ -55,8 +55,7 @@ public partial class UpdatesPage : System.Windows.Controls.UserControl
 
     private void UpdateBadge(string version, bool verified)
     {
-        var builtin = AgyCliService.BuiltinVerifiedVersions.Contains(version);
-        CompatBadgeText.Text = builtin ? "内置已验证" : verified ? "本机自检已通过" : "尚未验证兼容";
+        CompatBadgeText.Text = verified ? "支持凭据与额度" : "不可用";
         CompatBadge.Background = new SolidColorBrush(verified ? MediaColor.FromRgb(0xEC, 0xFD, 0xF3) : MediaColor.FromRgb(0xFF, 0xF7, 0xE6));
         CompatBadgeText.Foreground = new SolidColorBrush(verified ? MediaColor.FromRgb(0x02, 0x7A, 0x48) : MediaColor.FromRgb(0x8A, 0x5A, 0x00));
     }
@@ -97,7 +96,6 @@ public partial class UpdatesPage : System.Windows.Controls.UserControl
     private void SetButtonsEnabled(bool enabled)
     {
         ProbeButton.IsEnabled = enabled;
-        CompatButton.IsEnabled = enabled;
         ChooseCliButton.IsEnabled = enabled;
         ResetCliButton.IsEnabled = enabled;
         RunUpdateButton.IsEnabled = enabled;
@@ -137,34 +135,6 @@ public partial class UpdatesPage : System.Windows.Controls.UserControl
     }
 
     private async void Probe_OnClick(object sender, RoutedEventArgs e) => await ProbeVersionAsync();
-
-    private async void VerifyCompat_OnClick(object sender, RoutedEventArgs e)
-    {
-        if (_busy) return;
-        _busy = true;
-        SetButtonsEnabled(false);
-        _setHostStatus("正在空目录中执行只读隔离自检…");
-        try
-        {
-            var cliPath = _store.ReadSnapshot().Preferences.SelectedCliPath;
-            var res = await _cli.VerifyVersionCompatibilityAsync(cliPath, _store);
-            _lastProbe = res;
-            VersionText.Text = res.Version;
-            CliPathText.Text = res.Path;
-            UpdateBadge(res.Version, true);
-            _setHostStatus($"AGY {res.Version} 已通过隔离兼容性自检。");
-            StyledDialogWindow.Show(_ownerWindow(), $"AGY {res.Version} 已通过空目录文件后端与登录入口只读自检。", "兼容性自检通过");
-        }
-        catch (DomainException ex)
-        {
-            StyledDialogWindow.Show(_ownerWindow(), UiFormatting.ErrorText(ex.Code, ex.Message), "兼容性自检未通过", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-        finally
-        {
-            _busy = false;
-            SetButtonsEnabled(true);
-        }
-    }
 
     private async void ChooseCli_OnClick(object sender, RoutedEventArgs e)
     {

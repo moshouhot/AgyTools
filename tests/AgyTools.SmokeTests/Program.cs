@@ -139,6 +139,9 @@ internal static class Program
         Assert(!AgyCliService.IsAllowedVerificationUrl("https://evil.example/verify"), "evil URL must be rejected");
         Assert(AgyCliService.IsAllowedAuthorizationUrl("https://accounts.google.com/o/oauth2/auth?client_id=1"), "valid oauth url");
         Assert(!AgyCliService.IsAllowedAuthorizationUrl("https://accounts.google.com.evil/o/oauth2/auth?a=1"), "evil oauth url");
+        var realCli = new AgyCliService();
+        Assert(realCli.IsVersionVerified(new CliProbeResult(@"C:\agy.exe", "1.5.16")), "1.5.16 must be supported by default without version gating");
+        Assert(realCli.IsVersionVerified(new CliProbeResult(@"C:\agy.exe", "2.0.0")), "future AGY versions must be supported by default");
         return Task.CompletedTask;
     }
 
