@@ -10,7 +10,6 @@ using AgyTools.Desktop.Views;
 using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 using WpfButton = System.Windows.Controls.Button;
-using WpfClipboard = System.Windows.Clipboard;
 using WpfContextMenu = System.Windows.Controls.ContextMenu;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
 using WpfOpenFileDialog = Microsoft.Win32.OpenFileDialog;
@@ -51,6 +50,7 @@ public sealed class AccountCardVm : INotifyPropertyChanged
     public bool HasExtraBuckets { get; init; }
     public string ExtraBucketsHint { get; init; } = "";
     public string? CapturedAtIso { get; init; }
+    public DateTimeOffset? NextDueUtc { get; init; }
     public bool CanAutoRefresh { get; init; }
     public bool IsRefreshing { get; init; }
     public bool WaitingGap { get; init; }
@@ -79,7 +79,7 @@ public sealed class AccountCardVm : INotifyPropertyChanged
     public void RefreshTimeDisplay(TimeSpan cacheLifetime, bool autoRefreshEnabled)
     {
         UpdatedText = UiFormatting.FormatRefreshStatus(
-            CapturedAtIso, cacheLifetime, autoRefreshEnabled, CanAutoRefresh, IsRefreshing, WaitingGap);
+            CapturedAtIso, cacheLifetime, autoRefreshEnabled, CanAutoRefresh, IsRefreshing, WaitingGap, NextDueUtc);
     }
 }
 
@@ -234,14 +234,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         return TimeSpan.FromMinutes(mins);
     }
 
-    private bool IsSnapshotFresh(QuotaSnapshot? snap, DateTimeOffset now, TimeSpan lifetime)
-    {
-        if (snap is null || snap.Quota.Count == 0 || string.IsNullOrWhiteSpace(snap.CapturedAt))
-            return false;
-        if (!DateTimeOffset.TryParse(snap.CapturedAt, out var captured))
-            return false;
-        return (now - captured) < lifetime;
-    }
+    private bool IsSnapshotFresh(QuotaSnapshot? snap, DateTimeOffset now, TimeSpan lifetime) =>
+        QuotaCachePolicy.IsSnapshotFresh(snap, now, lifetime);
 
     private bool IsDefaultCacheFresh(StoreDocument doc, DateTimeOffset now, TimeSpan lifetime)
     {
@@ -284,11 +278,11 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             if (!canAuto) continue;
             if (_cardErrors.TryGetValue(acc.Email, out var code) && code is "usage_verification_required" or "usage_ineligible")
                 continue;
-            if (acc.Snapshot is not null && DateTimeOffset.TryParse(acc.Snapshot.CapturedAt, out var dt))
+            var due = QuotaCachePolicy.GetSnapshotDueUtc(acc.Snapshot, lifetime);
+            if (due.HasValue)
             {
                 anyTracked = true;
-                var due = dt + lifetime;
-                if (due < earliestDue) earliestDue = due;
+                if (due.Value < earliestDue) earliestDue = due.Value;
             }
         }
         if (!anyTracked)
@@ -348,10 +342,15 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             ScheduleFromCache();
     }
 
-    private void ScheduleNextRound(bool hadFailure)
+    private void ScheduleNextRound(bool hadFailure, bool rateLimited = false)
     {
         var now = DateTimeOffset.UtcNow;
-        if (hadFailure)
+        if (rateLimited)
+        {
+            _consecutiveFailures = Math.Max(_consecutiveFailures + 1, 2);
+            _nextAutoDue = now.AddMinutes(5);
+        }
+        else if (hadFailure)
         {
             _consecutiveFailures++;
             var backoffSec = _consecutiveFailures switch { 1 => 60, 2 => 300, _ => 900 };
@@ -574,6 +573,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 HasExtraBuckets = extraCount > 0,
                 ExtraBucketsHint = $"另有 {extraCount} 组额度，请点击「用量详情」查看",
                 CapturedAtIso = acc.Snapshot?.CapturedAt,
+                NextDueUtc = QuotaCachePolicy.GetSnapshotDueUtc(acc.Snapshot, cacheLifetime),
                 CanAutoRefresh = canAutoCard,
                 IsRefreshing = isRefreshing,
                 WaitingGap = _waitingGap,
@@ -708,7 +708,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 RenderView();
             }
 
-            if (!ct.IsCancellationRequested)
+            string? circuitAbort = _backgroundError is "usage_rate_limited" or "usage_network" ? _backgroundError : null;
+            if (!ct.IsCancellationRequested && circuitAbort is null)
             {
                 var skipDefault = obs is not null && (obs.QuotaReady || obs.QuotaError is "usage_verification_required" or "usage_ineligible")
                     ? obs.Email : null;
@@ -746,10 +747,15 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                         }),
                         cancellationToken: ct);
                     if (report.Failed > 0) hadFailure = true;
+                    circuitAbort = report.AbortedReason;
                     var totalOk = report.Updated + (obs?.QuotaReady == true ? 1 : 0);
-                    _setHostStatus(report.Cancelled
-                        ? $"已停止刷新：成功 {totalOk} · 失败 {report.Failed}"
-                        : $"刷新完成：成功 {totalOk} · 失败 {report.Failed}");
+                    _setHostStatus(report.AbortedReason == "usage_rate_limited"
+                        ? $"已暂停本轮刷新（请求限流）：成功 {totalOk} · 5 分钟后自动重试"
+                        : report.AbortedReason == "usage_network"
+                            ? $"已暂停本轮刷新（网络连接异常）：成功 {totalOk} · 稍后自动重试"
+                            : report.Cancelled
+                                ? $"已停止刷新：成功 {totalOk} · 失败 {report.Failed}"
+                                : $"刷新完成：成功 {totalOk} · 失败 {report.Failed}");
                 }
                 else if (obs is not null)
                 {
@@ -764,7 +770,13 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                     _setHostStatus("所有账号额度缓存均有效。");
                 }
             }
-            ScheduleNextRound(hadFailure);
+            else if (circuitAbort is not null)
+            {
+                _setHostStatus(circuitAbort == "usage_rate_limited"
+                    ? "已暂停本轮刷新（请求限流），5 分钟后自动重试。"
+                    : "已暂停本轮刷新（网络连接异常），稍后自动重试。");
+            }
+            ScheduleNextRound(hadFailure, rateLimited: circuitAbort == "usage_rate_limited");
         }
         finally
         {
@@ -1005,9 +1017,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         try
         {
             var cliPath = _store.ReadSnapshot().Preferences.SelectedCliPath;
-            var obs = await _interval.RunAsync(
-                ct => _profiles.SwitchAsync(targetEmail, source, cliPath, ct),
-                waitSec => Dispatcher.Invoke(() => _setHostStatus($"等待 {Math.Ceiling(waitSec)} 秒后切换到 {targetEmail}…")));
+            // Explicit manual switch executes immediately (matching CLI profile-switch) without waiting on the 15s background polling throttle.
+            var obs = await _profiles.SwitchAsync(targetEmail, source, cliPath);
             _defaultObservation = obs;
             _backgroundError = obs.QuotaReady ? null : obs.QuotaError;
             _setHostStatus($"已切换到 {targetEmail}。" + (obs.QuotaReady ? "额度已更新。" : ""));
@@ -1021,6 +1032,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         }
         finally
         {
+            try { _store.MarkQueryFinishedUnix(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0); } catch { }
             _busy = false;
             RenderView();
         }
@@ -1063,11 +1075,6 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             if (hasPrev) Add("导出上一版登录…", () => ExportSingleProfile(email, previous: true));
         }
         menu.Items.Add(new WpfSeparator());
-        Add("复制邮箱", () =>
-        {
-            try { WpfClipboard.SetText(email); _setHostStatus($"已复制：{email}"); } catch { }
-        });
-        Add("设置别名…", () => RenameAccount(email));
         Add("移除账号…", () => RemoveAccount(email));
 
         menu.PlacementTarget = btn;
@@ -1092,24 +1099,6 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         catch (DomainException ex)
         {
             StyledDialogWindow.Show(_ownerWindow(), UiFormatting.ErrorText(ex.Code, ex.Message), "导出失败", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-    }
-
-    private void RenameAccount(string email)
-    {
-        var acc = _store.ListAccounts().FirstOrDefault(a => a.Email.Equals(email, StringComparison.OrdinalIgnoreCase));
-        if (acc is null) return;
-        var next = StyledDialogWindow.PromptText(_ownerWindow(), "设置别名", $"为 {email} 设置备注别名：", acc.Alias);
-        if (next is null) return;
-        try
-        {
-            _store.RenameAccount(email, next);
-            _setHostStatus("别名已更新。");
-            RenderView();
-        }
-        catch (DomainException ex)
-        {
-            StyledDialogWindow.Show(_ownerWindow(), UiFormatting.ErrorText(ex.Code, ex.Message), "修改失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -1258,7 +1247,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         RenderView();
         try
         {
-            var obs = await _interval.RunAsync(ct => _profiles.RestoreRecoveryAsync(notice.Id, cancellationToken: ct));
+            var obs = await _profiles.RestoreRecoveryAsync(notice.Id);
             _defaultObservation = obs;
             _setHostStatus($"已恢复并确认 {obs.Email}。");
         }
@@ -1268,6 +1257,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         }
         finally
         {
+            try { _store.MarkQueryFinishedUnix(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0); } catch { }
             _busy = false;
             RenderView();
         }

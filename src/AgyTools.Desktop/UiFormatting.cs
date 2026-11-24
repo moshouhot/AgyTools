@@ -38,6 +38,7 @@ public static class UiFormatting
         ["switch_recovery_pending"] = "存在未完成的切换恢复事务，请先在顶部黄色提示条中处理。",
         ["profile_busy"] = "另一项登录操作正在进行，请稍后重试。",
         ["usage_network"] = "未能连接 AGY 额度服务，历史额度仍保留。",
+        ["usage_rate_limited"] = "触发请求限流，已暂停本轮刷新，稍后自动重试。",
         ["usage_format"] = "AGY 返回了无法识别的额度格式，历史额度仍保留。",
         ["usage_failed"] = "已确认登录，但 AGY 未返回额度。",
         ["agy_not_found"] = "未找到 agy.exe，请在「版本更新」中选择路径。",
@@ -111,7 +112,8 @@ public static class UiFormatting
         bool autoRefreshEnabled,
         bool canAutoRefresh,
         bool isRefreshing,
-        bool waitingGap)
+        bool waitingGap,
+        DateTimeOffset? nextDueUtc = null)
     {
         if (isRefreshing) return waitingGap ? "等待刷新队列…" : "正在刷新额度…";
         if (string.IsNullOrWhiteSpace(capturedAtIso) || !DateTimeOffset.TryParse(capturedAtIso, out var captured))
@@ -127,7 +129,8 @@ public static class UiFormatting
         if (!canAutoRefresh)
             return $"额度更新于 {ageText} 前";
 
-        var untilNext = (captured + cacheLifetime) - now;
+        var due = nextDueUtc ?? (captured + cacheLifetime);
+        var untilNext = due - now;
         if (untilNext <= TimeSpan.Zero)
             return $"额度更新于 {ageText} 前 · 即将更新";
         return $"额度更新于 {ageText} 前 · 距下次更新 {FormatMinuteSecond(untilNext)}";
