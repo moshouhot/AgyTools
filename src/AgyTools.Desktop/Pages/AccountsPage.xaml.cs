@@ -1009,7 +1009,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         }
 
         SwitchProcessSnapshot? processSnapshot = null;
-        var restartT3Code = false;
+        var restartDesktop = false;
         _confirmingSwitch = true;
         RenderView();
         try
@@ -1018,7 +1018,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 ? SwitchProcessSnapshot.Empty
                 : await Task.Run(() => _processRuntime.Inspect());
 
-            if (processSnapshot.HasRunningAgy)
+            if (processSnapshot.ShouldPromptBeforeSwitch)
             {
                 var dlg = new SwitchProcessWarningWindow(email, processSnapshot, () => _processRuntime.Inspect());
                 var owner = _ownerWindow();
@@ -1033,7 +1033,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                     _setHostStatus("已取消切换账号。");
                     return;
                 }
-                restartT3Code = dlg.Choice == SwitchProcessChoice.SwitchAndRestartT3Code;
+                restartDesktop = dlg.Choice == SwitchProcessChoice.SwitchAndRestartAntigravityDesktop;
                 processSnapshot = dlg.LatestSnapshot;
             }
         }
@@ -1043,12 +1043,12 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             RenderView();
         }
 
-        await SwitchToAccountAsync(email, restartT3Code, processSnapshot);
+        await SwitchToAccountAsync(email, restartDesktop, processSnapshot);
     }
 
     private async Task SwitchToAccountAsync(
         string targetEmail,
-        bool restartT3Code = false,
+        bool restartAntigravityDesktop = false,
         SwitchProcessSnapshot? processSnapshot = null)
     {
         // Direct one-click switch (matching CodexTools; crash-safe recovery & source preservation run automatically)
@@ -1065,32 +1065,32 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             _backgroundError = obs.QuotaReady ? null : obs.QuotaError;
             if (obs.QuotaReady) CheckQuotaAlerts(obs.Email, obs.Snapshot);
 
-            if (restartT3Code)
+            if (restartAntigravityDesktop)
             {
-                _setHostStatus($"已切换到 {targetEmail}，正在强制重启 T3 Code…");
+                _setHostStatus($"已切换到 {targetEmail}，正在强制重启 Antigravity Desktop…");
                 try
                 {
-                    var restart = await _processRuntime.ForceRestartT3CodeAsync(processSnapshot);
+                    var restart = await _processRuntime.ForceRestartAntigravityDesktopAsync(processSnapshot);
                     var standaloneNote = (processSnapshot?.StandaloneAgyCount ?? 0) > 0
-                        ? $"（另有 {processSnapshot!.StandaloneAgyCount} 个独立 agy 终端仍在运行）"
+                        ? $"（另有 {processSnapshot!.StandaloneAgyCount} 个外部 agy 进程仍在运行）"
                         : "";
-                    _setHostStatus($"已切换到 {targetEmail}，并已重启 T3 Code。{standaloneNote}");
+                    _setHostStatus($"已切换到 {targetEmail}，并已重启 Antigravity Desktop。{standaloneNote}");
                     if (restart.Warnings.Count > 0)
-                        _logger.Warn("T3 Code restart warnings: " + string.Join("; ", restart.Warnings));
+                        _logger.Warn("Antigravity Desktop restart warnings: " + string.Join("; ", restart.Warnings));
                 }
                 catch (Exception ex)
                 {
-                    _logger.Warn($"T3 Code force restart failed after switching to {SafeLogger.EmailFingerprint(targetEmail)}: {ex.Message}");
+                    _logger.Warn($"Antigravity Desktop force restart failed after switching to {SafeLogger.EmailFingerprint(targetEmail)}: {ex.Message}");
                     var reason = ex is DomainException dex
                         ? UiFormatting.ErrorText(dex.Code, dex.Message)
                         : ex.Message;
                     StyledDialogWindow.Show(
                         _ownerWindow(),
-                        $"账号已成功切换到 {targetEmail}，但强制重启 T3 Code 未完成：\n\n{reason}\n\n请手动重启 T3 Code 以立即使用新账号。",
-                        "T3 Code 重启未完成",
+                        $"账号已成功切换到 {targetEmail}，但强制重启 Antigravity Desktop 未完成：\n\n{reason}\n\n请手动重启 Antigravity Desktop 以立即使用新账号。",
+                        "Antigravity Desktop 重启未完成",
                         MessageBoxButton.OK,
                         MessageBoxImage.Warning);
-                    _setHostStatus($"已切换到 {targetEmail}，但 T3 Code 重启未完成，请手动重启。");
+                    _setHostStatus($"已切换到 {targetEmail}，但 Antigravity Desktop 重启未完成，请手动重启。");
                 }
             }
             else

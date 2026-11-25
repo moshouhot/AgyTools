@@ -4,7 +4,7 @@
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
-        Width="600"
+        Width="650"
         SizeToContent="Height"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
@@ -62,14 +62,14 @@
         <Border Width="30" Height="30" CornerRadius="8" Background="#D97706" VerticalAlignment="Center">
           <TextBlock Text="!" FontSize="15" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
         </Border>
-        <TextBlock x:Name="TitleText" Grid.Column="1" Margin="12,0,0,0" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="检测到运行中的 agy.exe 进程" />
+        <TextBlock x:Name="TitleText" Grid.Column="1" Margin="12,0,0,0" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="检测到运行中的 Antigravity / agy 进程" />
         <Button Grid.Column="2" Style="{StaticResource QuietButton}" Content="✕" MinHeight="28" MinWidth="28" Padding="6,2" Margin="8,-4,0,0" VerticalAlignment="Top" Click="Cancel_OnClick" />
       </Grid>
 
       <!-- Intro explanation -->
       <TextBlock x:Name="SummaryText" Grid.Row="1" Margin="42,10,0,0" FontSize="13" LineHeight="20" Foreground="{StaticResource UiTextBrush}" TextWrapping="Wrap" />
 
-      <!-- Running agy.exe list -->
+      <!-- Running process list -->
       <Border Grid.Row="2" Margin="42,12,0,0" Background="#F9FAFB" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10,8">
         <Grid>
           <ScrollViewer x:Name="ProcessScroll" MaxHeight="170" VerticalScrollBarVisibility="Auto">
@@ -85,7 +85,7 @@
                     <Border Background="#EEF2F6" CornerRadius="4" Padding="6,2" HorizontalAlignment="Left" VerticalAlignment="Center">
                       <TextBlock Text="{Binding PidText}" FontFamily="Consolas, Segoe UI" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" />
                     </Border>
-                    <TextBlock Grid.Column="1" Text="{Binding StartTimeText}" FontSize="12" Foreground="{StaticResource UiMutedBrush}" VerticalAlignment="Center" Margin="6,0" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="1" Text="{Binding DetailText}" FontSize="12" Foreground="{StaticResource UiMutedBrush}" VerticalAlignment="Center" Margin="6,0" TextTrimming="CharacterEllipsis" />
                     <Border Grid.Column="2" Background="{Binding SourceBg}" CornerRadius="4" Padding="7,2" VerticalAlignment="Center">
                       <TextBlock Text="{Binding SourceText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding SourceFg}" />
                     </Border>
@@ -94,13 +94,13 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
           </ScrollViewer>
-          <TextBlock x:Name="EmptyListText" Text="已无运行中的 agy.exe 进程，可以直接切换。" FontSize="12" Foreground="#027A48" Visibility="Collapsed" Padding="2,4" />
+          <TextBlock x:Name="EmptyListText" Text="已无运行中的 Antigravity Desktop 或 agy.exe 进程，可以直接切换。" FontSize="12" Foreground="#027A48" Visibility="Collapsed" Padding="2,4" />
         </Grid>
       </Border>
 
-      <!-- Conditional T3 Code notice -->
-      <Border x:Name="T3NoticeBox" Grid.Row="3" Margin="42,10,0,0" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="8" Padding="11,8" Visibility="Collapsed">
-        <TextBlock x:Name="T3NoticeText" FontSize="12" LineHeight="18" Foreground="#92400E" TextWrapping="Wrap" />
+      <!-- Conditional Antigravity Desktop notice -->
+      <Border x:Name="DesktopNoticeBox" Grid.Row="3" Margin="42,10,0,0" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="8" Padding="11,8" Visibility="Collapsed">
+        <TextBlock x:Name="DesktopNoticeText" FontSize="12" LineHeight="18" Foreground="#92400E" TextWrapping="Wrap" />
       </Border>
 
       <!-- Action buttons -->
@@ -113,7 +113,7 @@
         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
           <Button Style="{StaticResource CommonButton}" Content="取消" MinWidth="72" IsCancel="True" Click="Cancel_OnClick" />
           <Button x:Name="DirectSwitchButton" Style="{StaticResource PrimaryButton}" Content="直接切换" MinWidth="88" IsDefault="True" Click="DirectSwitch_OnClick" />
-          <Button x:Name="RestartT3Button" Style="{StaticResource DangerOutlineButton}" Content="切换并强制重启 T3 Code" Margin="0" Visibility="Collapsed" Click="RestartT3_OnClick" />
+          <Button x:Name="RestartDesktopButton" Style="{StaticResource DangerOutlineButton}" Content="切换并强制重启 Antigravity Desktop" Margin="0" Visibility="Collapsed" Click="RestartDesktop_OnClick" />
         </StackPanel>
       </Grid>
     </Grid>

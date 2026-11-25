@@ -100,18 +100,24 @@ public static class ShellSmoke
                     Capture(window, Path.Combine(output, $"{page}-{scale:0.0}.png"), scale);
             }
 
-            // Render SwitchProcessWarningWindow with synthetic running agy.exe + T3 Code to verify layout & bindings.
+            // Render SwitchProcessWarningWindow with synthetic running Antigravity Desktop + agy.exe to verify layout & bindings.
             var warnSnap = new SwitchProcessSnapshot(
                 AgyProcesses:
                 [
-                    new RunningAgyProcessInfo(47432, "agy.exe", @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe", DateTimeOffset.Now.AddHours(-20), false),
-                    new RunningAgyProcessInfo(20252, "agy.exe", @"C:\Users\Demo\.t3\tools\antigravity-acp\agy.exe", DateTimeOffset.Now.AddMinutes(-12), true),
+                    new RunningAgyProcessInfo(47432, "agy.exe", @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe", DateTimeOffset.Now.AddHours(-20), false, "独立终端"),
+                    new RunningAgyProcessInfo(20252, "agy.exe", @"C:\Users\Demo\.t3\tools\antigravity-acp\agy.exe", DateTimeOffset.Now.AddMinutes(-12), false, "T3 Code"),
                 ],
-                T3CodeInstances:
+                AntigravityDesktopInstances:
                 [
-                    new RunningT3CodeInfo(71472, "T3 Code (Nightly)", @"C:\Users\Demo\AppData\Local\Programs\t3code\T3 Code (Nightly).exe", DateTimeOffset.Now.AddMinutes(-15), [71472, 8572]),
+                    new RunningAntigravityDesktopInfo(
+                        81234,
+                        "Antigravity Desktop",
+                        @"C:\Users\Demo\AppData\Local\Programs\antigravity\Antigravity.exe",
+                        DateTimeOffset.Now.AddMinutes(-35),
+                        [81234, 81290],
+                        [81310]),
                 ],
-                T3CodeRelatedPids: [71472, 8572, 20252]);
+                AntigravityRelatedPids: [81234, 81290, 81310]);
             var warnDlg = new SwitchProcessWarningWindow("studio@example.test", warnSnap, () => warnSnap) { Owner = window };
             try
             {
