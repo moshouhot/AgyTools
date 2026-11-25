@@ -16,44 +16,47 @@ public sealed record RunningAgyProcessInfo(
     string Name,
     string? ExecutablePath,
     DateTimeOffset? StartTime,
-    bool IsT3CodeManaged);
+    bool IsAntigravityDesktopManaged,
+    string SourceLabel);
 
-public sealed record RunningT3CodeInfo(
+public sealed record RunningAntigravityDesktopInfo(
     int RootPid,
     string Name,
     string? ExecutablePath,
     DateTimeOffset? StartTime,
-    IReadOnlyList<int> AllProcessIds);
+    IReadOnlyList<int> AllProcessIds,
+    IReadOnlyList<int> LanguageServerPids);
 
 public sealed record SwitchProcessSnapshot(
     IReadOnlyList<RunningAgyProcessInfo> AgyProcesses,
-    IReadOnlyList<RunningT3CodeInfo> T3CodeInstances,
-    IReadOnlyList<int> T3CodeRelatedPids)
+    IReadOnlyList<RunningAntigravityDesktopInfo> AntigravityDesktopInstances,
+    IReadOnlyList<int> AntigravityRelatedPids)
 {
     public static SwitchProcessSnapshot Empty { get; } = new([], [], []);
 
     public bool HasRunningAgy => AgyProcesses.Count > 0;
-    public bool HasRunningT3Code => T3CodeInstances.Count > 0;
+    public bool HasRunningAntigravityDesktop => AntigravityDesktopInstances.Count > 0;
+    public bool ShouldPromptBeforeSwitch => HasRunningAgy || HasRunningAntigravityDesktop;
 
-    public IReadOnlyList<string> RestartableT3CodePaths => T3CodeInstances
+    public IReadOnlyList<string> RestartableAntigravityPaths => AntigravityDesktopInstances
         .Select(t => t.ExecutablePath)
         .Where(p => !string.IsNullOrWhiteSpace(p))
         .Select(p => p!)
         .Distinct(StringComparer.OrdinalIgnoreCase)
         .ToList();
 
-    public bool CanRestartT3Code => RestartableT3CodePaths.Count > 0;
-    public int StandaloneAgyCount => AgyProcesses.Count(p => !p.IsT3CodeManaged);
+    public bool CanRestartAntigravityDesktop => RestartableAntigravityPaths.Count > 0;
+    public int StandaloneAgyCount => AgyProcesses.Count(p => !p.IsAntigravityDesktopManaged);
 }
 
-public sealed record T3CodeRestartResult(
+public sealed record AntigravityDesktopRestartResult(
     int KilledCount,
     IReadOnlyList<string> RelaunchedPaths,
     IReadOnlyList<string> Warnings);
 
 /// <summary>
-/// Inspects running agy.exe and T3 Code processes on Windows and supports
-/// force-restarting T3 Code cleanly after switching the active AGY account.
+/// Inspects running agy.exe and Antigravity Desktop processes on Windows and supports
+/// force-restarting Antigravity Desktop cleanly after switching the active AGY account.
 /// </summary>
 public sealed class ProcessRuntimeService
 {
@@ -99,25 +102,43 @@ public sealed class ProcessRuntimeService
         return stem.Equals("agy", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool IsT3CodeProcessName(string? processName)
+    public static bool IsAntigravityDesktopProcessName(string? processName)
     {
         if (string.IsNullOrWhiteSpace(processName)) return false;
         var stem = Path.GetFileNameWithoutExtension(processName.Trim());
         if (stem.Equals("AgyTools", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("t3-resource-monitor", StringComparison.OrdinalIgnoreCase))
+            stem.Equals("Uninstall Antigravity", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("antigravity_tools", StringComparison.OrdinalIgnoreCase))
             return false;
 
+        return stem.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) ||
+               stem.StartsWith("Antigravity (", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsAntigravityLanguageServerProcessName(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        var stem = Path.GetFileNameWithoutExtension(processName.Trim());
+        return stem.Equals("language_server", StringComparison.OrdinalIgnoreCase) ||
+               stem.StartsWith("language_server_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsAntigravityLanguageServerPath(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath)) return false;
+        var normalized = executablePath.Replace('/', '\\');
+        return normalized.Contains(@"\antigravity\", StringComparison.OrdinalIgnoreCase) &&
+               IsAntigravityLanguageServerProcessName(Path.GetFileName(normalized));
+    }
+
+    public static bool IsT3CodeProcessName(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        var stem = Path.GetFileNameWithoutExtension(processName.Trim());
         return stem.Equals("T3 Code", StringComparison.OrdinalIgnoreCase) ||
                stem.StartsWith("T3 Code (", StringComparison.OrdinalIgnoreCase) ||
                stem.Equals("t3code", StringComparison.OrdinalIgnoreCase) ||
                stem.Equals("t3-code", StringComparison.OrdinalIgnoreCase);
-    }
-
-    public static bool IsT3ResourceMonitorProcessName(string? processName)
-    {
-        if (string.IsNullOrWhiteSpace(processName)) return false;
-        var stem = Path.GetFileNameWithoutExtension(processName.Trim());
-        return stem.Equals("t3-resource-monitor", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsT3ManagedAgyPath(string? executablePath)
@@ -141,9 +162,9 @@ public sealed class ProcessRuntimeService
             if (p.Pid > 0) byPid[p.Pid] = p;
         }
 
-        int? FindRootT3Ancestor(int pid)
+        int? FindTopMatchingAncestor(int pid, Func<RawProcessEntry, bool> predicate)
         {
-            int? topT3 = null;
+            int? top = null;
             var currentPid = pid;
             var visited = new HashSet<int> { pid };
             for (var depth = 0; depth < 32; depth++)
@@ -156,29 +177,51 @@ public sealed class ProcessRuntimeService
                 if (parent.StartTime.HasValue && current.StartTime.HasValue &&
                     parent.StartTime.Value > current.StartTime.Value.AddSeconds(2))
                     break;
-                if (IsT3CodeProcessName(parent.ProcessName))
-                    topT3 = parent.Pid;
+                if (predicate(parent))
+                    top = parent.Pid;
                 currentPid = parent.Pid;
             }
-            return topT3;
+            return top;
         }
 
-        // Group T3 Code processes under their root T3 Code process.
-        var t3All = processes.Where(p => p.Pid > 0 && IsT3CodeProcessName(p.ProcessName)).ToList();
-        var t3Groups = new Dictionary<int, List<RawProcessEntry>>();
-        foreach (var p in t3All)
+        // Group Antigravity Desktop Electron processes under their root Antigravity.exe process.
+        var desktopAll = processes.Where(p => p.Pid > 0 && IsAntigravityDesktopProcessName(p.ProcessName)).ToList();
+        var desktopGroups = new Dictionary<int, List<RawProcessEntry>>();
+        foreach (var p in desktopAll)
         {
-            var rootPid = FindRootT3Ancestor(p.Pid) ?? p.Pid;
-            if (!t3Groups.TryGetValue(rootPid, out var group))
+            var rootPid = FindTopMatchingAncestor(p.Pid, parent => IsAntigravityDesktopProcessName(parent.ProcessName)) ?? p.Pid;
+            if (!desktopGroups.TryGetValue(rootPid, out var group))
             {
                 group = [];
-                t3Groups[rootPid] = group;
+                desktopGroups[rootPid] = group;
             }
             group.Add(p);
         }
 
-        var t3Instances = new List<RunningT3CodeInfo>(t3Groups.Count);
-        foreach (var (rootPid, group) in t3Groups)
+        // Identify language_server processes belonging to Antigravity Desktop.
+        var langServerByRoot = new Dictionary<int, List<int>>();
+        var orphanAntigravityLangServers = new List<int>();
+        foreach (var p in processes)
+        {
+            if (p.Pid <= 0 || !IsAntigravityLanguageServerProcessName(p.ProcessName)) continue;
+            var desktopRoot = FindTopMatchingAncestor(p.Pid, parent => IsAntigravityDesktopProcessName(parent.ProcessName));
+            if (desktopRoot.HasValue)
+            {
+                if (!langServerByRoot.TryGetValue(desktopRoot.Value, out var list))
+                {
+                    list = [];
+                    langServerByRoot[desktopRoot.Value] = list;
+                }
+                list.Add(p.Pid);
+            }
+            else if (IsAntigravityLanguageServerPath(p.ExecutablePath))
+            {
+                orphanAntigravityLangServers.Add(p.Pid);
+            }
+        }
+
+        var desktopInstances = new List<RunningAntigravityDesktopInfo>(desktopGroups.Count);
+        foreach (var (rootPid, group) in desktopGroups)
         {
             var root = byPid.TryGetValue(rootPid, out var r)
                 ? r
@@ -186,16 +229,22 @@ public sealed class ProcessRuntimeService
             var exePath = !string.IsNullOrWhiteSpace(root.ExecutablePath)
                 ? root.ExecutablePath
                 : group.Select(g => g.ExecutablePath).FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
-            var displayName = Path.GetFileNameWithoutExtension(root.ProcessName.Trim());
-            if (string.IsNullOrWhiteSpace(displayName)) displayName = "T3 Code";
-            t3Instances.Add(new RunningT3CodeInfo(
+            var stem = Path.GetFileNameWithoutExtension(root.ProcessName.Trim());
+            var displayName = string.IsNullOrWhiteSpace(stem) || stem.Equals("Antigravity", StringComparison.OrdinalIgnoreCase)
+                ? "Antigravity Desktop"
+                : stem;
+            var lsPids = langServerByRoot.TryGetValue(rootPid, out var ls)
+                ? ls.Distinct().OrderBy(id => id).ToList()
+                : [];
+            desktopInstances.Add(new RunningAntigravityDesktopInfo(
                 root.Pid,
                 displayName,
                 exePath,
                 root.StartTime,
-                group.Select(g => g.Pid).Distinct().OrderBy(id => id).ToList()));
+                group.Select(g => g.Pid).Distinct().OrderBy(id => id).ToList(),
+                lsPids));
         }
-        t3Instances.Sort((a, b) =>
+        desktopInstances.Sort((a, b) =>
         {
             var cmp = (a.StartTime ?? DateTimeOffset.MaxValue).CompareTo(b.StartTime ?? DateTimeOffset.MaxValue);
             return cmp != 0 ? cmp : a.RootPid.CompareTo(b.RootPid);
@@ -207,11 +256,19 @@ public sealed class ProcessRuntimeService
         {
             if (p.Pid <= 0 || !IsAgyProcessName(p.ProcessName)) continue;
             if (excludeParentPid.HasValue && p.ParentPid == excludeParentPid.Value) continue;
-            var isT3Managed = FindRootT3Ancestor(p.Pid).HasValue || IsT3ManagedAgyPath(p.ExecutablePath);
+            var isDesktopManaged = FindTopMatchingAncestor(p.Pid, parent => IsAntigravityDesktopProcessName(parent.ProcessName)).HasValue;
+            var isT3Managed = !isDesktopManaged &&
+                              (FindTopMatchingAncestor(p.Pid, parent => IsT3CodeProcessName(parent.ProcessName)).HasValue ||
+                               IsT3ManagedAgyPath(p.ExecutablePath));
+            var sourceLabel = isDesktopManaged
+                ? "Antigravity Desktop"
+                : isT3Managed
+                    ? "T3 Code"
+                    : "独立终端";
             var exeName = p.ProcessName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
                 ? p.ProcessName
                 : p.ProcessName + ".exe";
-            agyList.Add(new RunningAgyProcessInfo(p.Pid, exeName, p.ExecutablePath, p.StartTime, isT3Managed));
+            agyList.Add(new RunningAgyProcessInfo(p.Pid, exeName, p.ExecutablePath, p.StartTime, isDesktopManaged, sourceLabel));
         }
         agyList.Sort((a, b) =>
         {
@@ -219,30 +276,29 @@ public sealed class ProcessRuntimeService
             return cmp != 0 ? cmp : a.Pid.CompareTo(b.Pid);
         });
 
-        // Collect all PIDs that belong to T3 Code so force-restart terminates only T3 Code + its helpers/ACP agy.exe.
+        // Collect all PIDs belonging to Antigravity Desktop so force-restart terminates only Antigravity Desktop
+        // + its language_server + any agy.exe spawned by it (never T3 Code, standalone agy.exe, or AgyTools itself).
         var relatedPids = new HashSet<int>();
-        foreach (var p in t3All) relatedPids.Add(p.Pid);
-        foreach (var agy in agyList.Where(a => a.IsT3CodeManaged)) relatedPids.Add(agy.Pid);
-        foreach (var p in processes)
-        {
-            if (p.Pid > 0 && IsT3ResourceMonitorProcessName(p.ProcessName) && FindRootT3Ancestor(p.Pid).HasValue)
-                relatedPids.Add(p.Pid);
-        }
+        foreach (var p in desktopAll) relatedPids.Add(p.Pid);
+        foreach (var list in langServerByRoot.Values)
+            foreach (var pid in list) relatedPids.Add(pid);
+        foreach (var pid in orphanAntigravityLangServers) relatedPids.Add(pid);
+        foreach (var agy in agyList.Where(a => a.IsAntigravityDesktopManaged)) relatedPids.Add(agy.Pid);
         if (excludeSelfPid.HasValue) relatedPids.Remove(excludeSelfPid.Value);
 
         return new SwitchProcessSnapshot(
             agyList,
-            t3Instances,
+            desktopInstances,
             relatedPids.OrderBy(id => id).ToList());
     }
 
-    public async Task<T3CodeRestartResult> ForceRestartT3CodeAsync(
+    public async Task<AntigravityDesktopRestartResult> ForceRestartAntigravityDesktopAsync(
         SwitchProcessSnapshot? initialSnapshot = null,
         CancellationToken cancellationToken = default)
     {
         var fresh = Inspect();
-        var relaunchPaths = fresh.RestartableT3CodePaths
-            .Concat(initialSnapshot?.RestartableT3CodePaths ?? [])
+        var relaunchPaths = fresh.RestartableAntigravityPaths
+            .Concat(initialSnapshot?.RestartableAntigravityPaths ?? [])
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -251,7 +307,7 @@ public sealed class ProcessRuntimeService
             relaunchPaths = relaunchPaths.Where(File.Exists).ToList();
 
         if (relaunchPaths.Count == 0)
-            throw new DomainException("t3_path_unavailable", "未找到可重启的 T3 Code 可执行文件路径，请手动重启 T3 Code。");
+            throw new DomainException("antigravity_path_unavailable", "未找到可重启的 Antigravity Desktop 可执行文件路径，请手动重启。");
 
         var warnings = new List<string>();
         var killedPids = new HashSet<int>();
@@ -269,14 +325,14 @@ public sealed class ProcessRuntimeService
                 catch (Exception ex)
                 {
                     warnings.Add($"结束进程 PID {pid} 失败：{ex.Message}");
-                    _logger?.Warn($"failed to terminate T3 Code related process {pid}: {ex.Message}");
+                    _logger?.Warn($"failed to terminate Antigravity Desktop related process {pid}: {ex.Message}");
                 }
             }
         }
 
-        KillBatch(fresh.T3CodeRelatedPids);
+        KillBatch(fresh.AntigravityRelatedPids);
 
-        // Wait up to 5 seconds for all T3 Code processes and T3-managed agy.exe processes to exit cleanly
+        // Wait up to 5 seconds for all Antigravity Desktop processes and language_server to exit cleanly
         // so Electron releases its single-instance lock before relaunch.
         var stragglerSweeps = 0;
         for (var attempt = 0; attempt < 34; attempt++)
@@ -286,11 +342,11 @@ public sealed class ProcessRuntimeService
             if (!anyAlive)
             {
                 var check = Inspect();
-                if (check.T3CodeRelatedPids.Count == 0) break;
+                if (check.AntigravityRelatedPids.Count == 0) break;
                 if (stragglerSweeps < 3)
                 {
                     stragglerSweeps++;
-                    KillBatch(check.T3CodeRelatedPids);
+                    KillBatch(check.AntigravityRelatedPids);
                 }
             }
             await _delayAsync(TimeSpan.FromMilliseconds(150), cancellationToken);
@@ -310,13 +366,13 @@ public sealed class ProcessRuntimeService
             }
             catch (Exception ex)
             {
-                _logger?.Error($"failed to relaunch T3 Code at {exePath}", ex);
-                throw new DomainException("t3_restart_failed", $"已结束 T3 Code，但重新启动失败：{ex.Message}", ex);
+                _logger?.Error($"failed to relaunch Antigravity Desktop at {exePath}", ex);
+                throw new DomainException("antigravity_restart_failed", $"已结束 Antigravity Desktop，但重新启动失败：{ex.Message}", ex);
             }
         }
 
-        _logger?.Info($"force-restarted T3 Code: killed={killedPids.Count} relaunched={relaunched.Count}");
-        return new T3CodeRestartResult(killedPids.Count, relaunched, warnings);
+        _logger?.Info($"force-restarted Antigravity Desktop: killed={killedPids.Count} relaunched={relaunched.Count}");
+        return new AntigravityDesktopRestartResult(killedPids.Count, relaunched, warnings);
     }
 
     private static void DefaultKillProcess(int pid)
@@ -377,7 +433,7 @@ public sealed class ProcessRuntimeService
             CloseHandle(snapshot);
         }
 
-        // Only open handles for interesting processes (agy, T3 Code, t3-resource-monitor) and their ancestors.
+        // Only open handles for interesting processes (agy, Antigravity Desktop, language_server, T3 Code) and their ancestors.
         var byPid = new Dictionary<int, (int ParentPid, string ExeFile)>(rawNodes.Count);
         foreach (var n in rawNodes)
         {
@@ -388,8 +444,9 @@ public sealed class ProcessRuntimeService
         foreach (var n in rawNodes)
         {
             if (!IsAgyProcessName(n.ExeFile) &&
-                !IsT3CodeProcessName(n.ExeFile) &&
-                !IsT3ResourceMonitorProcessName(n.ExeFile))
+                !IsAntigravityDesktopProcessName(n.ExeFile) &&
+                !IsAntigravityLanguageServerProcessName(n.ExeFile) &&
+                !IsT3CodeProcessName(n.ExeFile))
                 continue;
 
             var curr = n.Pid;

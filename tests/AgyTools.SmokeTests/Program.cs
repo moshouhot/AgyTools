@@ -38,7 +38,7 @@ internal static class Program
             await Run("Legacy Python SQLite migration (P1-01: accounts, active+previous logins, bindings, settings)", () => TestLegacyPythonMigrationAsync(root));
             await Run("AutoRefreshPolicy visibility & toggle gate (P2-02)", TestAutoRefreshPolicyAsync);
             await Run("QuotaCachePolicy reset-aware expiry, 5s default gap & batch circuit-breaker (v1.2.4)", () => TestRefreshTimingPolicyAsync(root));
-            await Run("Switch process guard: agy.exe detection, T3 Code tree & force-restart", TestSwitchProcessGuardAndT3RestartAsync);
+            await Run("Switch process guard: Antigravity Desktop & agy.exe detection + force-restart", TestSwitchProcessGuardAndAntigravityRestartAsync);
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
             return 0;
@@ -1116,68 +1116,85 @@ internal static class Program
             $"circuit-breaker must abort after 1 rate-limited account (got results={report.Results.Count}, calls={cbCli.ProfileCalls})");
     }
 
-    private static async Task TestSwitchProcessGuardAndT3RestartAsync()
+    private static async Task TestSwitchProcessGuardAndAntigravityRestartAsync()
     {
-        var t0 = new DateTimeOffset(2026, 11, 24, 19, 0, 0, TimeSpan.FromHours(8));
+        var t0 = new DateTimeOffset(2026, 11, 25, 18, 0, 0, TimeSpan.FromHours(8));
+        const string desktopExe = @"C:\Users\Demo\AppData\Local\Programs\antigravity\Antigravity.exe";
+        const string langServerExe = @"C:\Users\Demo\AppData\Local\Programs\antigravity\resources\bin\language_server.exe";
+        const string uninstallExe = @"C:\Users\Demo\AppData\Local\Programs\antigravity\Uninstall Antigravity.exe";
+        const string thirdPartyExe = @"C:\Users\Demo\AppData\Local\Antigravity Tools\antigravity_tools.exe";
         const string t3Exe = @"C:\Users\Demo\AppData\Local\Programs\t3code\T3 Code (Nightly).exe";
         const string t3AgyExe = @"C:\Users\Demo\.t3\tools\antigravity-acp\win32-x64\versions\abc\agy.exe";
         const string cliAgyExe = @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe";
         const int selfPid = 14352;
 
-        // 1. No agy.exe running (even if T3 Code is running) => HasRunningAgy is false (no dialog needed).
-        var onlyT3 = ProcessRuntimeService.Analyze(
+        // 1. Only Antigravity Desktop running (0 agy.exe) => STILL triggers prompt & can force-restart!
+        var desktopOnly = ProcessRuntimeService.Analyze(
         [
             new RawProcessEntry(19496, 1000, "explorer.exe", @"C:\Windows\explorer.exe", t0.AddHours(-5)),
-            new RawProcessEntry(71472, 19496, "T3 Code (Nightly).exe", t3Exe, t0),
-            new RawProcessEntry(8572, 71472, "T3 Code (Nightly).exe", t3Exe, t0.AddSeconds(1)),
+            new RawProcessEntry(81234, 19496, "Antigravity.exe", desktopExe, t0),
+            new RawProcessEntry(81290, 81234, "Antigravity.exe", desktopExe, t0.AddSeconds(1)),
+            new RawProcessEntry(81310, 81234, "language_server.exe", langServerExe, t0.AddSeconds(2)),
         ], excludeParentPid: selfPid, excludeSelfPid: selfPid);
-        Assert(!onlyT3.HasRunningAgy, "no agy.exe should not trigger reminder");
-        Assert(onlyT3.HasRunningT3Code && onlyT3.CanRestartT3Code, "T3 Code should still be detected");
+        Assert(!desktopOnly.HasRunningAgy, "no agy.exe present");
+        Assert(desktopOnly.HasRunningAntigravityDesktop && desktopOnly.CanRestartAntigravityDesktop,
+            "Antigravity Desktop must be detected and restartable");
+        Assert(desktopOnly.ShouldPromptBeforeSwitch, "running Antigravity Desktop alone must prompt before switch");
+        Assert(desktopOnly.AntigravityDesktopInstances.Count == 1 && desktopOnly.AntigravityDesktopInstances[0].RootPid == 81234,
+            "Electron child must fold into single Antigravity root");
+        Assert(desktopOnly.AntigravityDesktopInstances[0].LanguageServerPids.SequenceEqual([81310]),
+            "language_server.exe must be linked to Antigravity root");
 
-        // 2. Standalone agy.exe without T3 Code => HasRunningAgy true, HasRunningT3Code false.
-        var standaloneOnly = ProcessRuntimeService.Analyze(
+        // 2. Standalone agy.exe + T3 Code + Uninstall Antigravity + antigravity_tools => must NOT match Antigravity Desktop.
+        var nonDesktop = ProcessRuntimeService.Analyze(
         [
             new RawProcessEntry(47432, 19496, "agy.exe", cliAgyExe, t0.AddDays(-2)),
+            new RawProcessEntry(71472, 19496, "T3 Code (Nightly).exe", t3Exe, t0),
+            new RawProcessEntry(72001, 19496, "Uninstall Antigravity.exe", uninstallExe, t0),
+            new RawProcessEntry(72002, 19496, "antigravity_tools.exe", thirdPartyExe, t0),
         ], excludeParentPid: selfPid, excludeSelfPid: selfPid);
-        Assert(standaloneOnly.HasRunningAgy && standaloneOnly.AgyProcesses.Count == 1, "standalone agy.exe must be detected");
-        Assert(!standaloneOnly.AgyProcesses[0].IsT3CodeManaged, "standalone agy.exe must not be marked T3-managed");
-        Assert(!standaloneOnly.HasRunningT3Code && !standaloneOnly.CanRestartT3Code, "T3 Code must not be detected");
+        Assert(nonDesktop.HasRunningAgy && nonDesktop.ShouldPromptBeforeSwitch, "standalone agy.exe must trigger reminder");
+        Assert(!nonDesktop.HasRunningAntigravityDesktop && !nonDesktop.CanRestartAntigravityDesktop,
+            "uninstaller, third-party tools, and T3 Code must not be detected as Antigravity Desktop");
 
-        // 3. Full realistic process tree: T3 Code root + helpers + acp-mcp-bridge + t3-resource-monitor + T3 agy.exe
-        //    + older standalone agy.exe + AgyTools' own transient child agy.exe + PID-reused parent guard.
+        // 3. Full realistic process tree: Antigravity Desktop + helpers + language_server + Antigravity-managed agy.exe
+        //    + T3 Code + T3 agy.exe + standalone agy.exe + AgyTools' own child agy.exe + PID-reused parent guard.
         var fullTree = new List<RawProcessEntry>
         {
             new(19496, 1000, "explorer.exe", @"C:\Windows\explorer.exe", t0.AddHours(-10)),
             new(selfPid, 19496, "AgyTools.exe", @"C:\Tools\AgyTools.exe", t0.AddMinutes(-20)),
-            new(99001, selfPid, "agy.exe", cliAgyExe, t0.AddSeconds(-1)), // AgyTools' own child -> must be excluded
-            new(71472, 19496, "T3 Code (Nightly).exe", t3Exe, t0),
-            new(55196, 71472, "T3 Code (Nightly).exe", t3Exe, t0.AddSeconds(1)),
-            new(8572, 71472, "T3 Code (Nightly).exe", t3Exe, t0.AddSeconds(1)),
-            new(66256, 8572, "t3-resource-monitor.exe", @"C:\Users\Demo\AppData\Local\Programs\t3code\resources\t3-resource-monitor.exe", t0.AddSeconds(2)),
-            new(20252, 8572, "agy.exe", t3AgyExe, t0.AddMinutes(3)),
-            new(38400, 20252, "T3 Code (Nightly).exe", t3Exe, t0.AddMinutes(3).AddSeconds(2)), // acp-mcp-bridge child of agy.exe
+            new(99001, selfPid, "agy.exe", cliAgyExe, t0.AddSeconds(-1)), // AgyTools' own child -> excluded
+            new(81234, 19496, "Antigravity.exe", desktopExe, t0),
+            new(81290, 81234, "Antigravity.exe", desktopExe, t0.AddSeconds(1)),
+            new(81310, 81234, "language_server.exe", langServerExe, t0.AddSeconds(2)),
+            new(81350, 81310, "agy.exe", cliAgyExe, t0.AddSeconds(3)), // agy spawned under Antigravity Desktop
+            new(71472, 19496, "T3 Code (Nightly).exe", t3Exe, t0.AddMinutes(-5)),
+            new(20252, 71472, "agy.exe", t3AgyExe, t0.AddMinutes(1)), // T3 Code agy -> must NOT be killed by Antigravity restart
             new(47432, 19496, "agy.exe", cliAgyExe, t0.AddDays(-2)), // oldest standalone agy.exe
-            // PID reuse test: standalone agy started 1 day ago whose recorded ParentPid 71472 was later reused by T3 Code at t0.
-            new(55736, 71472, "agy.exe", cliAgyExe, t0.AddDays(-1)),
+            // PID reuse test: standalone agy started 1 day ago whose recorded ParentPid 81234 was later reused by Antigravity at t0.
+            new(55736, 81234, "agy.exe", cliAgyExe, t0.AddDays(-1)),
         };
 
         var snap = ProcessRuntimeService.Analyze(fullTree, excludeParentPid: selfPid, excludeSelfPid: selfPid);
-        Assert(snap.AgyProcesses.Count == 3, $"expected 3 external agy.exe processes, got {snap.AgyProcesses.Count}");
-        Assert(snap.AgyProcesses[0].Pid == 47432 && !snap.AgyProcesses[0].IsT3CodeManaged, "oldest standalone agy must be first");
-        Assert(snap.AgyProcesses[1].Pid == 55736 && !snap.AgyProcesses[1].IsT3CodeManaged, "PID-reused parent must not misclassify older standalone agy as T3-managed");
-        Assert(snap.AgyProcesses[2].Pid == 20252 && snap.AgyProcesses[2].IsT3CodeManaged, "T3 ACP agy must be classified as T3-managed");
-        Assert(snap.StandaloneAgyCount == 2, $"expected 2 standalone agy processes, got {snap.StandaloneAgyCount}");
-        Assert(snap.T3CodeInstances.Count == 1 && snap.T3CodeInstances[0].RootPid == 71472,
-            $"expected 1 root T3 Code instance (71472), got {snap.T3CodeInstances.Count}");
-        Assert(snap.RestartableT3CodePaths.SequenceEqual([t3Exe]), "restartable path mismatch");
-        Assert(snap.T3CodeRelatedPids.Contains(71472) && snap.T3CodeRelatedPids.Contains(8572) &&
-               snap.T3CodeRelatedPids.Contains(38400) && snap.T3CodeRelatedPids.Contains(20252) &&
-               snap.T3CodeRelatedPids.Contains(66256),
-            "T3CodeRelatedPids must include all T3 Code processes, resource monitor, and T3-managed agy.exe");
-        Assert(!snap.T3CodeRelatedPids.Contains(47432) && !snap.T3CodeRelatedPids.Contains(55736) && !snap.T3CodeRelatedPids.Contains(selfPid),
-            "T3CodeRelatedPids must never include standalone agy.exe or selfPid");
+        Assert(snap.AgyProcesses.Count == 4, $"expected 4 external agy.exe processes, got {snap.AgyProcesses.Count}");
+        Assert(snap.AgyProcesses[0].Pid == 47432 && snap.AgyProcesses[0].SourceLabel == "独立终端", "oldest standalone agy must be first");
+        Assert(snap.AgyProcesses[1].Pid == 55736 && !snap.AgyProcesses[1].IsAntigravityDesktopManaged,
+            "PID-reused parent must not misclassify older standalone agy as Antigravity-managed");
+        Assert(snap.AgyProcesses[2].Pid == 81350 && snap.AgyProcesses[2].IsAntigravityDesktopManaged && snap.AgyProcesses[2].SourceLabel == "Antigravity Desktop",
+            "agy under Antigravity Desktop must be classified as Antigravity Desktop");
+        Assert(snap.AgyProcesses[3].Pid == 20252 && !snap.AgyProcesses[3].IsAntigravityDesktopManaged && snap.AgyProcesses[3].SourceLabel == "T3 Code",
+            "T3 ACP agy must be labeled T3 Code and not Antigravity-managed");
+        Assert(snap.StandaloneAgyCount == 3, $"expected 3 external non-Antigravity agy processes, got {snap.StandaloneAgyCount}");
+        Assert(snap.RestartableAntigravityPaths.SequenceEqual([desktopExe]), "restartable Antigravity path mismatch");
+        Assert(snap.AntigravityRelatedPids.Contains(81234) && snap.AntigravityRelatedPids.Contains(81290) &&
+               snap.AntigravityRelatedPids.Contains(81310) && snap.AntigravityRelatedPids.Contains(81350),
+            "AntigravityRelatedPids must include Antigravity.exe, language_server.exe, and Antigravity-managed agy.exe");
+        Assert(!snap.AntigravityRelatedPids.Contains(71472) && !snap.AntigravityRelatedPids.Contains(20252) &&
+               !snap.AntigravityRelatedPids.Contains(47432) && !snap.AntigravityRelatedPids.Contains(55736) &&
+               !snap.AntigravityRelatedPids.Contains(selfPid),
+            "AntigravityRelatedPids must never include T3 Code, standalone agy.exe, or selfPid");
 
-        // 4. ForceRestartT3CodeAsync: kills only T3-related PIDs, waits for exit, relaunches root exe once.
+        // 4. ForceRestartAntigravityDesktopAsync: kills only Antigravity-related PIDs, waits for exit, relaunches Antigravity.exe once.
         var alive = new HashSet<int>(fullTree.Select(p => p.Pid));
         var killed = new List<int>();
         var launched = new List<string>();
@@ -1190,35 +1207,37 @@ internal static class Program
             delayAsync: (_, _) => Task.CompletedTask,
             selfPid: selfPid);
 
-        var restart = await runtime.ForceRestartT3CodeAsync(snap);
-        Assert(restart.KilledCount == 6, $"expected 6 killed T3-related PIDs, got {restart.KilledCount}");
-        Assert(killed.Contains(71472) && killed.Contains(20252) && killed.Contains(38400) && killed.Contains(66256),
-            "all T3 Code processes and T3 agy.exe must be killed");
-        Assert(!killed.Contains(47432) && !killed.Contains(55736) && !killed.Contains(selfPid),
-            "standalone agy.exe and selfPid must not be killed");
-        Assert(launched.Count == 1 && launched[0] == t3Exe, $"expected T3 Code relaunched once at {t3Exe}");
+        var restart = await runtime.ForceRestartAntigravityDesktopAsync(snap);
+        Assert(restart.KilledCount == 4, $"expected 4 killed Antigravity-related PIDs, got {restart.KilledCount}");
+        Assert(killed.Contains(81234) && killed.Contains(81290) && killed.Contains(81310) && killed.Contains(81350),
+            "all Antigravity Desktop processes, language_server, and its agy.exe must be killed");
+        Assert(!killed.Contains(71472) && !killed.Contains(20252) && !killed.Contains(47432) &&
+               !killed.Contains(55736) && !killed.Contains(selfPid),
+            "T3 Code, standalone agy.exe, and selfPid must never be killed");
+        Assert(launched.Count == 1 && launched[0] == desktopExe, $"expected Antigravity Desktop relaunched once at {desktopExe}");
 
-        // 5. Missing executable path fails cleanly with t3_path_unavailable and kills nothing.
+        // 5. Missing executable path fails cleanly with antigravity_path_unavailable and kills nothing.
         var noPathKilled = 0;
         var noPathRuntime = new ProcessRuntimeService(
             logger: null,
-            processEnumerator: () => [new RawProcessEntry(71472, 19496, "T3 Code (Nightly).exe", null, t0)],
+            processEnumerator: () => [new RawProcessEntry(81234, 19496, "Antigravity.exe", null, t0)],
             killProcess: _ => noPathKilled++,
             isProcessAlive: _ => false,
             launchExecutable: _ => { },
             delayAsync: (_, _) => Task.CompletedTask,
             selfPid: selfPid);
         var threwUnavailable = false;
-        try { await noPathRuntime.ForceRestartT3CodeAsync(); }
-        catch (DomainException ex) when (ex.Code == "t3_path_unavailable") { threwUnavailable = true; }
-        Assert(threwUnavailable && noPathKilled == 0, "missing T3 Code path must throw t3_path_unavailable without killing anything");
+        try { await noPathRuntime.ForceRestartAntigravityDesktopAsync(); }
+        catch (DomainException ex) when (ex.Code == "antigravity_path_unavailable") { threwUnavailable = true; }
+        Assert(threwUnavailable && noPathKilled == 0,
+            "missing Antigravity Desktop path must throw antigravity_path_unavailable without killing anything");
 
         // 6. Live read-only Windows Toolhelp32 enumeration sanity check (never kills anything).
         var liveRaw = ProcessRuntimeService.EnumerateWindowsProcesses();
         Assert(liveRaw.Count > 0 && liveRaw.Any(p => p.Pid == Environment.ProcessId),
             "live Windows process enumeration must include the current test process");
         var liveSnap = new ProcessRuntimeService().Inspect();
-        Assert(liveSnap.AgyProcesses.All(p => p.Pid > 0) && !liveSnap.T3CodeRelatedPids.Contains(Environment.ProcessId),
+        Assert(liveSnap.AgyProcesses.All(p => p.Pid > 0) && !liveSnap.AntigravityRelatedPids.Contains(Environment.ProcessId),
             "live Inspect() must produce valid PIDs and never target self");
     }
 
