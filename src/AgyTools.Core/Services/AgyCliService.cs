@@ -262,6 +262,134 @@ public sealed partial class AgyCliService : IAgyCliService
         return (isNetwork ? "usage_network" : exitCode == 0 ? "usage_format" : "usage_failed", null);
     }
 
+    public static string? ParseAcpTierResponse(string jsonLine)
+    {
+        if (string.IsNullOrWhiteSpace(jsonLine)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonLine);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                return null;
+            if (!result.TryGetProperty("_meta", out var meta) || meta.ValueKind != JsonValueKind.Object)
+                return null;
+            if (!meta.TryGetProperty("antigravity", out var ag) || ag.ValueKind != JsonValueKind.Object)
+                return null;
+            if (!ag.TryGetProperty("tier", out var tier) || tier.ValueKind != JsonValueKind.Object)
+                return null;
+
+            string? name = null;
+            if (tier.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String)
+                name = nameProp.GetString()?.Trim();
+            if (string.IsNullOrWhiteSpace(name) &&
+                tier.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String)
+                name = idProp.GetString()?.Trim();
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 64 || name.Any(char.IsControl))
+                return null;
+            return name;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string?> QueryPlanTierViaAcpAsync(
+        string exe, string workingDir, string? isolatedGeminiDir, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var logFile = Path.Combine(workingDir, "acp-tier.log");
+            var psi = new ProcessStartInfo(exe)
+            {
+                WorkingDirectory = workingDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("acp");
+            psi.ArgumentList.Add("--log-file");
+            psi.ArgumentList.Add(logFile);
+            psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+            if (!string.IsNullOrEmpty(isolatedGeminiDir))
+            {
+                psi.ArgumentList.Add("--gemini-dir");
+                psi.ArgumentList.Add(isolatedGeminiDir);
+                psi.ArgumentList.Add("--app-data-dir");
+                psi.ArgumentList.Add("antigravity-cli");
+                psi.Environment["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 1";
+            }
+
+            using var proc = Process.Start(psi);
+            if (proc is null) return null;
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(TimeSpan.FromSeconds(8));
+                var drainErr = proc.StandardError.ReadToEndAsync(cts.Token);
+
+                await proc.StandardInput.WriteLineAsync(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}");
+                await proc.StandardInput.WriteLineAsync(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"authenticate\",\"params\":{\"methodId\":\"oauth-personal\"}}");
+                await proc.StandardInput.FlushAsync(cts.Token);
+
+                string? tier = null;
+                while (!cts.IsCancellationRequested)
+                {
+                    var line = await proc.StandardOutput.ReadLineAsync(cts.Token);
+                    if (line is null) break;
+                    if (!line.TrimStart().StartsWith('{')) continue;
+                    var parsed = ParseAcpTierResponse(line);
+                    if (parsed is not null)
+                    {
+                        tier = parsed;
+                        break;
+                    }
+                    // Stop as soon as id:2 responds (even if error or missing tier).
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        if (doc.RootElement.TryGetProperty("id", out var idEl) &&
+                            idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt32(out var idVal) && idVal == 2)
+                            break;
+                    }
+                    catch { }
+                }
+
+                try { proc.StandardInput.Close(); } catch { }
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(entireProcessTree: true); proc.WaitForExit(1500); } catch { }
+                }
+                try { _ = await drainErr; } catch { }
+
+                if (!string.IsNullOrEmpty(isolatedGeminiDir))
+                {
+                    var logs = ReadBoundedText(logFile);
+                    if (!logs.Contains("Using file-based token storage because SSH session detected", StringComparison.Ordinal))
+                        return null;
+                }
+                return tier;
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(entireProcessTree: true); proc.WaitForExit(1500); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<QueryObservation> QueryDefaultAsync(string? selectedPath = null, StateStore? store = null, CancellationToken cancellationToken = default)
     {
         var (obs, _) = await QueryInternalAsync(selectedPath, payload: null, store, cancellationToken);
@@ -365,6 +493,14 @@ public sealed partial class AgyCliService : IAgyCliService
             }
 
             var quota = exitCode == 0 ? ParseQuotaReport(stdout) : new Dictionary<string, QuotaBucket>();
+            string? planTier = null;
+            if (!string.IsNullOrEmpty(email) && !cancellationToken.IsCancellationRequested)
+            {
+                var isolatedGemini = payload is not null && credPath is not null
+                    ? Path.Combine(tempDir, "gemini")
+                    : null;
+                planTier = await QueryPlanTierViaAcpAsync(probe.Path, tempDir, isolatedGemini, cancellationToken);
+            }
             var observation = new QueryObservation
             {
                 Email = email,
@@ -373,6 +509,7 @@ public sealed partial class AgyCliService : IAgyCliService
                 Snapshot = new QuotaSnapshot
                 {
                     CapturedAt = DateTimeOffset.UtcNow.ToString("O"),
+                    PlanTier = planTier,
                     Quota = quota,
                 },
             };

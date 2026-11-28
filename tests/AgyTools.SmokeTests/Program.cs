@@ -37,7 +37,7 @@ internal static class Program
             await Run("English AI CLI contract, strict arg validation (P1-03) & unified removal (P1-04)", () => TestCliContractAsync(root));
             await Run("Legacy Python SQLite migration (P1-01: accounts, active+previous logins, bindings, settings)", () => TestLegacyPythonMigrationAsync(root));
             await Run("AutoRefreshPolicy visibility & toggle gate (P2-02)", TestAutoRefreshPolicyAsync);
-            await Run("QuotaCachePolicy reset-aware expiry, 5s default gap & batch circuit-breaker (v1.2.4)", () => TestRefreshTimingPolicyAsync(root));
+            await Run("QuotaCachePolicy reset-aware expiry, 60s default gap & batch circuit-breaker", () => TestRefreshTimingPolicyAsync(root));
             await Run("Switch process guard: Antigravity Desktop & agy.exe detection + force-restart", TestSwitchProcessGuardAndAntigravityRestartAsync);
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
@@ -146,6 +146,17 @@ internal static class Program
         var realCli = new AgyCliService();
         Assert(realCli.IsVersionVerified(new CliProbeResult(@"C:\agy.exe", "1.5.16")), "1.5.16 must be supported by default without version gating");
         Assert(realCli.IsVersionVerified(new CliProbeResult(@"C:\agy.exe", "2.0.0")), "future AGY versions must be supported by default");
+
+        // Official ACP authenticate response tier parsing
+        Assert(AgyCliService.ParseAcpTierResponse(
+            "{\"jsonrpc\":\"2.0\",\"result\":{\"_meta\":{\"antigravity\":{\"tier\":{\"name\":\"Google AI Pro\",\"id\":\"g1-pro-tier\"}}}},\"id\":2}") == "Google AI Pro",
+            "ACP tier name parse failed");
+        Assert(AgyCliService.ParseAcpTierResponse(
+            "{\"jsonrpc\":\"2.0\",\"result\":{\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"free-tier\"}}}},\"id\":2}") == "free-tier",
+            "ACP tier id fallback failed");
+        Assert(AgyCliService.ParseAcpTierResponse("{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":1}") is null,
+            "ACP response without tier must return null");
+        Assert(AgyCliService.ParseAcpTierResponse("not-json") is null, "malformed ACP line must return null");
         return Task.CompletedTask;
     }
 
@@ -1059,9 +1070,9 @@ internal static class Program
 
     private static async Task TestRefreshTimingPolicyAsync(string root)
     {
-        // Defaults: 15-minute cache lifetime & 5-second query interval gap
+        // Defaults: 15-minute cache lifetime & 60-second query interval gap
         Assert(new AppPreferences().AutoRefreshMinutes == 15, "default AutoRefreshMinutes should be 15");
-        Assert(Math.Abs(new QueryInterval().GapSeconds - 5.0) < 0.001, "default QueryInterval gap should be 5s");
+        Assert(Math.Abs(new QueryInterval().GapSeconds - 60.0) < 0.001, "default QueryInterval gap should be 60s");
 
         // QuotaCachePolicy: earliest pending ResetTime (> CapturedAt) + 15s expires cache early!
         var t0 = new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);

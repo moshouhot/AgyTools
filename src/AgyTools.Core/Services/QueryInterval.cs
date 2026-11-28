@@ -4,11 +4,11 @@ namespace AgyTools.Core.Services;
 
 /// <summary>
 /// Serializes AGY quota queries and enforces a minimum gap after completion
-/// (default 5s, including failures), optionally coordinated across processes via StateStore.
+/// (default 60s, including failures), optionally coordinated across processes via StateStore.
 /// </summary>
 public sealed class QueryInterval
 {
-    public const double DefaultGapSeconds = 5.0;
+    public const double DefaultGapSeconds = 60.0;
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly StateStore? _store;
