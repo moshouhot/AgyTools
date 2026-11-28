@@ -37,6 +37,11 @@ public sealed class AccountCardVm : INotifyPropertyChanged
     public string TitleText { get; init; } = "";
     public string SubtitleText { get; init; } = "";
     public bool HasSubtitle => !string.IsNullOrEmpty(SubtitleText);
+    public string PlanBadgeText { get; init; } = "";
+    public string PlanTooltip { get; init; } = "";
+    public bool HasPlanBadge => !string.IsNullOrEmpty(PlanBadgeText);
+    public MediaBrush PlanBadgeBg { get; init; } = new SolidColorBrush(MediaColor.FromRgb(0xF2, 0xF4, 0xF7));
+    public MediaBrush PlanBadgeFg { get; init; } = UiFormatting.BrushMuted;
     public bool IsCurrent { get; init; }
     public bool HasProfile { get; init; }
     public bool HasPreviousProfile { get; init; }
@@ -113,6 +118,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private Task? _refreshTask;
     private string? _activeRefreshingEmail;
     private bool _waitingGap;
+    private DateTimeOffset? _waitUntilUtc;
     private CancellationTokenSource? _opCts;
     private readonly DispatcherTimer _autoTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private List<AccountCardVm> _currentCards = [];
@@ -332,6 +338,11 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         foreach (var card in _currentCards)
             card.RefreshTimeDisplay(lifetime, prefs.AutoRefreshEnabled);
         UpdateScheduleStatusText(prefs);
+        if (_busy && _waitingGap && _waitUntilUtc.HasValue)
+        {
+            var remSec = Math.Max(1, (int)Math.Ceiling((_waitUntilUtc.Value - DateTimeOffset.UtcNow).TotalSeconds));
+            _setHostStatus($"等待 {remSec} 秒后刷新 {(_activeRefreshingEmail ?? "默认账号")}…");
+        }
 
         if (!AutoRefreshPolicy.ShouldStartAutomaticRefresh(
                 prefs.AutoRefreshEnabled, winVisible, winMinimized, _busy,
@@ -540,16 +551,14 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 fgColor = MediaColor.FromRgb(0x66, 0x70, 0x85);
             }
 
-            // Subtitle: show custom alias + plan tier without ever repeating raw email
+            // Subtitle: show custom alias only (subscription tier has its own badge next to email)
             var defaultAlias = AgyTools.Core.Services.Validation.DefaultAliasForEmail(acc.Email);
             var hasCustomAlias = !string.IsNullOrWhiteSpace(acc.Alias) &&
                                  !acc.Alias.Equals(acc.Email, StringComparison.OrdinalIgnoreCase) &&
                                  !acc.Alias.Equals(defaultAlias, StringComparison.OrdinalIgnoreCase);
             var plan = acc.Snapshot?.PlanTier;
-            var subtitleParts = new List<string>();
-            if (hasCustomAlias) subtitleParts.Add(acc.Alias);
-            if (!string.IsNullOrWhiteSpace(plan)) subtitleParts.Add(plan);
-            var subtitle = subtitleParts.Count > 0 ? string.Join(" · ", subtitleParts) : "AGY 账号";
+            var planBadge = UiFormatting.FormatPlanTierBadge(plan);
+            var subtitle = hasCustomAlias ? acc.Alias : "";
 
             var showPrimary = !isCurrent;
             var primaryLabel = hasProf ? "切换到此账号" : "重新登录";
@@ -563,6 +572,10 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 Email = acc.Email,
                 TitleText = acc.Email,
                 SubtitleText = subtitle,
+                PlanBadgeText = planBadge?.Label ?? "",
+                PlanTooltip = plan ?? "",
+                PlanBadgeBg = planBadge?.Bg ?? UiFormatting.BrushMuted,
+                PlanBadgeFg = planBadge?.Fg ?? UiFormatting.BrushMuted,
                 IsCurrent = isCurrent,
                 HasProfile = hasProf,
                 HasPreviousProfile = hasPrev,
@@ -643,8 +656,16 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 {
                     obs = await _interval.RunAsync(
                         token => _cli.QueryDefaultAsync(cliPath, _store, token),
-                        waitSec => Dispatcher.Invoke(() => _setHostStatus($"等待 {Math.Ceiling(waitSec)} 秒后刷新默认账号…")),
+                        waitSec => Dispatcher.Invoke(() =>
+                        {
+                            _activeRefreshingEmail = null;
+                            _waitingGap = true;
+                            _waitUntilUtc = DateTimeOffset.UtcNow.AddSeconds(waitSec);
+                            _setHostStatus($"等待 {Math.Ceiling(waitSec)} 秒后刷新默认账号…");
+                        }),
                         ct);
+                    _waitingGap = false;
+                    _waitUntilUtc = null;
                     _defaultObservation = obs;
                     _cliVersion = obs.CliVersion;
                     _backgroundError = obs.QuotaReady ? null : obs.QuotaError;
@@ -732,6 +753,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                         {
                             _activeRefreshingEmail = email;
                             _waitingGap = true;
+                            _waitUntilUtc = DateTimeOffset.UtcNow.AddSeconds(sec);
                             _setHostStatus($"等待 {Math.Ceiling(sec)} 秒后刷新 {email}…");
                             RenderView();
                         }),
@@ -739,12 +761,14 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                         {
                             _activeRefreshingEmail = email;
                             _waitingGap = false;
+                            _waitUntilUtc = null;
                             _setHostStatus($"正在刷新 {email}…");
                             RenderView();
                         }),
                         onResult: item => Dispatcher.Invoke(() =>
                         {
                             _waitingGap = false;
+                            _waitUntilUtc = null;
                             ApplyCardRefreshResult(item);
                             RenderView();
                         }),
@@ -788,6 +812,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             _refreshActive = false;
             _activeRefreshingEmail = null;
             _waitingGap = false;
+            _waitUntilUtc = null;
             _opCts?.Dispose();
             _opCts = null;
             RenderView();
@@ -945,12 +970,14 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 waitSec => Dispatcher.Invoke(() =>
                 {
                     _waitingGap = true;
+                    _waitUntilUtc = DateTimeOffset.UtcNow.AddSeconds(waitSec);
                     _setHostStatus($"等待 {Math.Ceiling(waitSec)} 秒后刷新 {email}…");
                     RenderView();
                 }),
                 () => Dispatcher.Invoke(() =>
                 {
                     _waitingGap = false;
+                    _waitUntilUtc = null;
                     _setHostStatus($"正在刷新 {email}…");
                     RenderView();
                 }),
@@ -974,6 +1001,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             _refreshActive = false;
             _activeRefreshingEmail = null;
             _waitingGap = false;
+            _waitUntilUtc = null;
             _opCts?.Dispose();
             _opCts = null;
             RenderView();

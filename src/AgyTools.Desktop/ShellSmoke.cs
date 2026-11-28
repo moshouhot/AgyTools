@@ -76,6 +76,23 @@ public static class ShellSmoke
                 },
             },
         });
+        store.Mutate(doc =>
+        {
+            var studio = doc.Accounts.FirstOrDefault(a => a.Email == "studio@example.test");
+            if (studio is not null)
+            {
+                studio.Snapshot = new QuotaSnapshot
+                {
+                    CapturedAt = nowIso,
+                    PlanTier = "Google AI Ultra",
+                    Quota = new()
+                    {
+                        ["gemini-5h"] = new() { RemainingFraction = 1.0, ResetTime = reset5h },
+                        ["gemini-weekly"] = new() { RemainingFraction = 0.75, ResetTime = resetWk },
+                    },
+                };
+            }
+        });
         store.BindConversation("71fa162c-6eee-4ed8-a820-9590ed3c11cf", "核心开发对话");
 
         using var bindingErrors = new BindingErrorsListener();

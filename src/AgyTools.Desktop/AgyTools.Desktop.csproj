@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Console subsystem keeps stdout/stdin capture working for AI CLI & Antigravity Stop Hooks;
-         EntryPoint hides any OS-allocated console when launched in GUI mode. -->
-    <OutputType>Exe</OutputType>
+    <!-- WinExe prevents any console window flash on double-click / startup;
+         CLI subcommands & Stop Hooks attach to the parent console or use standard pipes seamlessly. -->
+    <OutputType>WinExe</OutputType>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>

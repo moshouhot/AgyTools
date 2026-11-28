@@ -60,6 +60,33 @@ public static class UiFormatting
     public static readonly MediaBrush BrushMuted = Freeze(MediaColor.FromRgb(0x66, 0x70, 0x85));
     public static readonly MediaBrush BrushInk = Freeze(MediaColor.FromRgb(0x17, 0x20, 0x33));
 
+    private static readonly MediaBrush TierUltraBg = Freeze(MediaColor.FromRgb(0xF3, 0xE8, 0xFF));
+    private static readonly MediaBrush TierUltraFg = Freeze(MediaColor.FromRgb(0x7E, 0x22, 0xCE));
+    private static readonly MediaBrush TierProBg = Freeze(MediaColor.FromRgb(0xEE, 0xF2, 0xFF));
+    private static readonly MediaBrush TierProFg = Freeze(MediaColor.FromRgb(0x43, 0x38, 0xCA));
+    private static readonly MediaBrush TierPlusBg = Freeze(MediaColor.FromRgb(0xEC, 0xFE, 0xFF));
+    private static readonly MediaBrush TierPlusFg = Freeze(MediaColor.FromRgb(0x0E, 0x74, 0x90));
+    private static readonly MediaBrush TierEnterpriseBg = Freeze(MediaColor.FromRgb(0xFE, 0xF3, 0xC7));
+    private static readonly MediaBrush TierEnterpriseFg = Freeze(MediaColor.FromRgb(0xB4, 0x53, 0x09));
+    private static readonly MediaBrush TierFreeBg = Freeze(MediaColor.FromRgb(0xF2, 0xF4, 0xF7));
+    private static readonly MediaBrush TierFreeFg = Freeze(MediaColor.FromRgb(0x47, 0x54, 0x67));
+
+    public static (string Label, MediaBrush Bg, MediaBrush Fg)? FormatPlanTierBadge(string? rawTier)
+    {
+        if (string.IsNullOrWhiteSpace(rawTier)) return null;
+        var t = rawTier.Trim();
+        var lower = t.ToLowerInvariant();
+        if (lower.Contains("ultra")) return ("Ultra", TierUltraBg, TierUltraFg);
+        if (lower.Contains("pro")) return ("Pro", TierProBg, TierProFg);
+        if (lower.Contains("plus")) return ("Plus", TierPlusBg, TierPlusFg);
+        if (lower.Contains("enterprise") || lower.Contains("business") || lower.Contains("workspace"))
+            return ("Enterprise", TierEnterpriseBg, TierEnterpriseFg);
+        if (lower.Contains("free") || lower.Contains("standard") || lower.Contains("legacy"))
+            return ("Free", TierFreeBg, TierFreeFg);
+        var label = t.Length > 16 ? t[..16] : t;
+        return (label, TierFreeBg, TierFreeFg);
+    }
+
     private static SolidColorBrush Freeze(MediaColor c)
     {
         var b = new SolidColorBrush(c);

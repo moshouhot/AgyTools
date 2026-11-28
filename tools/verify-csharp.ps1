@@ -14,8 +14,8 @@ try {
 
     Write-Output "=== [3/4] Verify Desktop CLI contract ==="
     $exe = Join-Path $projectRoot "src/AgyTools.Desktop/bin/$Configuration/net10.0-windows/AgyTools.exe"
-    $ver = & $exe --version
-    if ($LASTEXITCODE -ne 0) { throw 'AgyTools.exe --version failed.' }
+    $ver = (& $exe --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $ver -notmatch '^AgyTools \d+\.\d+\.\d+') { throw "AgyTools.exe --version failed: '$ver'" }
     Write-Output $ver
     & $exe --help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'AgyTools.exe --help failed.' }
