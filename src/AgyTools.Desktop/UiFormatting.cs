@@ -188,7 +188,7 @@ public static class UiFormatting
     }
 
     public static string FormatQuotaValueCompact(AccountQuotaValueEstimate? est) =>
-        est is null ? "" : $"{FormatShortUsd(est.Available5hUsd)}/5h {FormatShortUsd(est.AvailableWeeklyUsd)}/1w";
+        est is null ? "" : $"{FormatShortUsd(est.Full5hUsd)}/5h {FormatShortUsd(est.FullWeeklyUsd)}/1w";
 
     public static string FormatQuotaValueTooltip(AccountQuotaValueEstimate? est)
     {
@@ -202,7 +202,6 @@ public static class UiFormatting
         var lines = new List<string>
         {
             $"预估剩余可用价值：5h 约 {FormatShortUsd(est.Available5hUsd)} · 1周 约 {FormatShortUsd(est.AvailableWeeklyUsd)}",
-            $"满额折算预估：5h 约 {FormatShortUsd(est.Full5hUsd)} · 1周 约 {FormatShortUsd(est.FullWeeklyUsd)}",
         };
         var poolParts = new List<string>();
         if (est.GeminiAvailable5hUsd > 0 || est.GeminiAvailableWeeklyUsd > 0)
@@ -217,21 +216,14 @@ public static class UiFormatting
 
     private static readonly MediaBrush BrushValueCalibrated = Freeze(MediaColor.FromRgb(0x47, 0x54, 0x67));
     private static readonly MediaBrush BrushValueEstimated = Freeze(MediaColor.FromRgb(0x98, 0xA2, 0xB3));
-    private static readonly MediaBrush BrushValueDepleted = Freeze(MediaColor.FromRgb(0xB4, 0x53, 0x09));
 
-    public static MediaBrush QuotaValueBrush(AccountQuotaValueEstimate? est)
-    {
-        if (est is null) return BrushValueEstimated;
-        if (est.AvailableWeeklyUsd <= 0.05 && est.Available5hUsd <= 0.05)
-            return BrushValueDepleted;
-        return string.Equals(est.Source, "self", StringComparison.OrdinalIgnoreCase)
+    public static MediaBrush QuotaValueBrush(AccountQuotaValueEstimate? est) =>
+        est is not null && string.Equals(est.Source, "self", StringComparison.OrdinalIgnoreCase)
             ? BrushValueCalibrated
             : BrushValueEstimated;
-    }
 
     public static FontWeight QuotaValueFontWeight(AccountQuotaValueEstimate? est) =>
-        est is not null && (string.Equals(est.Source, "self", StringComparison.OrdinalIgnoreCase) ||
-            (est.AvailableWeeklyUsd <= 0.05 && est.Available5hUsd <= 0.05))
+        est is not null && string.Equals(est.Source, "self", StringComparison.OrdinalIgnoreCase)
             ? FontWeights.SemiBold
             : FontWeights.Normal;
 }
