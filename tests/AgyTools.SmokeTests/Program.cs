@@ -39,6 +39,8 @@ internal static class Program
             await Run("AutoRefreshPolicy visibility & toggle gate (P2-02)", TestAutoRefreshPolicyAsync);
             await Run("QuotaCachePolicy reset-aware expiry, 60s default gap & batch circuit-breaker", () => TestRefreshTimingPolicyAsync(root));
             await Run("Switch process guard: Antigravity Desktop & agy.exe detection + force-restart", TestSwitchProcessGuardAndAntigravityRestartAsync);
+            await Run("UsageStatsService: isolated T3 SQLite+Protobuf scan, Union-Find dedupe, same-email merge & tiered pricing", () => TestUsageStatsServiceAsync(root));
+            await Run("QuotaValueEstimator: self-calibration, same-tier peer pooling, weekly cap & reset persistence", () => TestQuotaValueEstimationAsync(root));
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
             return 0;
@@ -1250,6 +1252,398 @@ internal static class Program
         var liveSnap = new ProcessRuntimeService().Inspect();
         Assert(liveSnap.AgyProcesses.All(p => p.Pid > 0) && !liveSnap.AntigravityRelatedPids.Contains(Environment.ProcessId),
             "live Inspect() must produce valid PIDs and never target self");
+    }
+
+    private static byte[] PbVarint(ulong value)
+    {
+        var list = new List<byte>(10);
+        do
+        {
+            var b = (byte)(value & 0x7F);
+            value >>= 7;
+            if (value != 0) b |= 0x80;
+            list.Add(b);
+        } while (value != 0);
+        return [.. list];
+    }
+
+    private static byte[] PbFieldVarint(int fieldNumber, ulong value)
+    {
+        var tag = PbVarint(((ulong)fieldNumber << 3) | 0);
+        var val = PbVarint(value);
+        return [.. tag, .. val];
+    }
+
+    private static byte[] PbFieldBytes(int fieldNumber, byte[] payload)
+    {
+        var tag = PbVarint(((ulong)fieldNumber << 3) | 2);
+        var len = PbVarint((ulong)payload.Length);
+        return [.. tag, .. len, .. payload];
+    }
+
+    private static byte[] PbFieldString(int fieldNumber, string text) =>
+        PbFieldBytes(fieldNumber, Encoding.UTF8.GetBytes(text));
+
+    private static byte[] PbConcat(params byte[][] parts)
+    {
+        var total = parts.Sum(p => p.Length);
+        var buf = new byte[total];
+        var pos = 0;
+        foreach (var p in parts)
+        {
+            Buffer.BlockCopy(p, 0, buf, pos, p.Length);
+            pos += p.Length;
+        }
+        return buf;
+    }
+
+    private static byte[] PbTimestamp(DateTimeOffset dto) =>
+        PbFieldVarint(1, (ulong)dto.ToUnixTimeSeconds());
+
+    private static byte[] PbUsage(
+        int modelId, long uncached, long output, long cacheCreate, long cached,
+        string? key11 = null, string? key12 = null)
+    {
+        var parts = new List<byte[]>();
+        if (modelId > 0) parts.Add(PbFieldVarint(1, (ulong)modelId));
+        if (uncached > 0) parts.Add(PbFieldVarint(2, (ulong)uncached));
+        if (output > 0) parts.Add(PbFieldVarint(3, (ulong)output));
+        if (cacheCreate > 0) parts.Add(PbFieldVarint(4, (ulong)cacheCreate));
+        if (cached > 0) parts.Add(PbFieldVarint(5, (ulong)cached));
+        if (!string.IsNullOrEmpty(key11)) parts.Add(PbFieldString(11, key11));
+        if (!string.IsNullOrEmpty(key12)) parts.Add(PbFieldString(12, key12));
+        return PbConcat([.. parts]);
+    }
+
+    private static byte[] PbGenMetaBlob(string modelName, int modelId, DateTimeOffset ts, byte[] usage)
+    {
+        var inner = PbConcat(
+            modelId > 0 ? PbFieldVarint(3, (ulong)modelId) : [],
+            PbFieldBytes(4, usage),
+            PbFieldBytes(9, PbFieldBytes(4, PbTimestamp(ts))),
+            !string.IsNullOrEmpty(modelName) ? PbFieldString(19, modelName) : []);
+        return PbFieldBytes(1, inner);
+    }
+
+    private static byte[] PbStepMetaBlob(string modelName, int modelId, DateTimeOffset ts, byte[] usage)
+    {
+        var modelMsg = PbConcat(
+            modelId > 0 ? PbFieldVarint(1, (ulong)modelId) : [],
+            !string.IsNullOrEmpty(modelName) ? PbFieldString(12, modelName) : []);
+        return PbConcat(
+            PbFieldBytes(8, PbTimestamp(ts)),
+            PbFieldBytes(9, usage),
+            modelMsg.Length > 0 ? PbFieldBytes(24, modelMsg) : []);
+    }
+
+    private static void WriteSyntheticConversationDb(
+        string dbPath,
+        (long idx, byte[] data)[] genRows,
+        (long idx, byte[] metadata)[] stepRows)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+        var rc = sqlite3_open_v2(Encoding.UTF8.GetBytes(dbPath + "\0"), out var db, 0x00000006, IntPtr.Zero);
+        Assert(rc == 0 && db != IntPtr.Zero, $"failed to create conversation db: {dbPath}");
+        try
+        {
+            ExecSqlite(db, "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);");
+            ExecSqlite(db, "CREATE TABLE steps(idx INTEGER, metadata BLOB);");
+            foreach (var (idx, blob) in genRows)
+                ExecSqlite(db, $"INSERT INTO gen_metadata(idx, data) VALUES({idx}, X'{Convert.ToHexString(blob)}');");
+            foreach (var (idx, blob) in stepRows)
+                ExecSqlite(db, $"INSERT INTO steps(idx, metadata) VALUES({idx}, X'{Convert.ToHexString(blob)}');");
+        }
+        finally
+        {
+            _ = sqlite3_close(db);
+        }
+    }
+
+    private static async Task TestUsageStatsServiceAsync(string root)
+    {
+        var usageRoot = Path.Combine(root, "usage-stats-test");
+        var storePaths = new AppPaths(Path.Combine(usageRoot, "store"), Path.Combine(usageRoot, "backups"));
+        storePaths.EnsureDirectories();
+
+        var t3UserData = Path.Combine(usageRoot, "t3-userdata");
+        var providersDir = Path.Combine(t3UserData, "providers", "antigravity");
+        var fixedNow = new DateTimeOffset(2026, 12, 1, 15, 0, 0, TimeSpan.FromHours(8));
+
+        // Write synthetic LiteLLM pricing table in T3 cache (tests first-party alias + >200k context tier, 0 network)
+        Directory.CreateDirectory(t3UserData);
+        File.WriteAllText(Path.Combine(t3UserData, "usage-model-rates.json"), JsonSerializer.Serialize(new
+        {
+            fetchedAtMs = fixedNow.ToUnixTimeMilliseconds(),
+            document = new Dictionary<string, object>
+            {
+                ["gemini/gemini-4-neon"] = new Dictionary<string, object>
+                {
+                    ["input_cost_per_token"] = 2.0e-6,
+                    ["output_cost_per_token"] = 10.0e-6,
+                    ["cache_read_input_token_cost"] = 0.2e-6,
+                    ["input_cost_per_token_above_200k_tokens"] = 4.0e-6,
+                    ["output_cost_per_token_above_200k_tokens"] = 20.0e-6,
+                    ["cache_read_input_token_cost_above_200k_tokens"] = 0.4e-6,
+                },
+                ["claude-opus-4-6"] = new Dictionary<string, object>
+                {
+                    ["input_cost_per_token"] = 5.0e-6,
+                    ["output_cost_per_token"] = 25.0e-6,
+                    ["cache_read_input_token_cost"] = 0.5e-6,
+                    ["cache_creation_input_token_cost"] = 6.25e-6,
+                },
+                ["gemini-3.5-flash"] = new Dictionary<string, object>
+                {
+                    ["input_cost_per_token"] = 0.3e-6,
+                    ["output_cost_per_token"] = 2.5e-6,
+                    ["cache_read_input_token_cost"] = 0.03e-6,
+                },
+            },
+        }), Encoding.UTF8);
+
+        // Instance A1 -> EmailA (2 records, one duplicated across gen_metadata + steps to test Union-Find dedupe)
+        var instA1 = Path.Combine(providersDir, "aaa111111111", "antigravity-acp");
+        Directory.CreateDirectory(instA1);
+        File.WriteAllText(Path.Combine(instA1, "antigravity-oauth-token"),
+            JsonSerializer.Serialize(new { id_token_email = EmailA }));
+        var tsNov30 = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.FromHours(8));
+        var tsDec01 = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.FromHours(8));
+        var usageNeonTier = PbUsage(0, uncached: 50_000, output: 10_000, cacheCreate: 0, cached: 200_000, key11: "dup-key-1");
+        var usageOpusToday = PbUsage(1026, uncached: 10_000, output: 2_000, cacheCreate: 5_000, cached: 40_000, key12: "opus-key-2");
+        WriteSyntheticConversationDb(
+            Path.Combine(instA1, "conversations", "sess-a1.db"),
+            genRows: [(1, PbGenMetaBlob("gemini-4-neon", 0, tsNov30, usageNeonTier))],
+            stepRows:
+            [
+                (1, PbStepMetaBlob("gemini-4-neon", 0, tsNov30, usageNeonTier)), // duplicate of gen row 1 -> must dedupe!
+                (2, PbStepMetaBlob("", 1026, tsDec01, usageOpusToday)),          // modelId 1026 -> claude-opus-4-6 fallback
+            ]);
+
+        // Instance A2 -> same EmailA in uppercase (must merge with instA1 under first@example.test)
+        var instA2 = Path.Combine(providersDir, "aaa222222222", "antigravity-acp");
+        Directory.CreateDirectory(instA2);
+        File.WriteAllText(Path.Combine(instA2, "antigravity-oauth-token"),
+            JsonSerializer.Serialize(new { id_token_email = EmailA.ToUpperInvariant() }));
+        var tsNov29 = new DateTimeOffset(2026, 11, 29, 14, 0, 0, TimeSpan.FromHours(8));
+        var usageNeonBase = PbUsage(0, uncached: 20_000, output: 5_000, cacheCreate: 0, cached: 80_000, key11: "neon-base-3");
+        WriteSyntheticConversationDb(
+            Path.Combine(instA2, "conversations", "sess-a2.db"),
+            genRows: [(1, PbGenMetaBlob("gemini-4-neon", 0, tsNov29, usageNeonBase))],
+            stepRows: []);
+
+        // Instance B -> EmailB (gemini-3-flash-agent -> maps to gemini-3.5-flash)
+        var instB = Path.Combine(providersDir, "bbb333333333", "antigravity-acp");
+        Directory.CreateDirectory(instB);
+        File.WriteAllText(Path.Combine(instB, "antigravity-oauth-token"),
+            JsonSerializer.Serialize(new { id_token_email = EmailB }));
+        var tsNov28 = new DateTimeOffset(2026, 11, 28, 9, 0, 0, TimeSpan.FromHours(8));
+        var usageFlash = PbUsage(0, uncached: 100_000, output: 20_000, cacheCreate: 0, cached: 0, key11: "flash-key-4");
+        WriteSyntheticConversationDb(
+            Path.Combine(instB, "conversations", "sess-b1.db"),
+            genRows: [],
+            stepRows: [(1, PbStepMetaBlob("gemini-3-flash-agent", 0, tsNov28, usageFlash))]);
+
+        // Sibling .gemini/antigravity-cli directory must NEVER be scanned!
+        var geminiCliDb = Path.Combine(usageRoot, ".gemini", "antigravity-cli", "conversations", "ignored.db");
+        WriteSyntheticConversationDb(
+            geminiCliDb,
+            genRows: [(1, PbGenMetaBlob("gemini-4-neon", 0, tsDec01, PbUsage(0, 999_999, 999_999, 0, 0, key11: "should-ignore")))],
+            stepRows: []);
+
+        using var logger = new SafeLogger(storePaths.LogsDirectory);
+        var service = new UsageStatsService(storePaths, logger, t3UserDataDir: t3UserData, httpClient: null, nowProvider: () => fixedNow);
+
+        // 1. Last7Days report (all accounts)
+        var r7 = await service.ComputeReportAsync(UsageTimeRange.Last7Days);
+        Assert(r7.ScannedInstances == 3 && r7.ScannedDatabases == 3,
+            $"expected 3 scanned instances/dbs, got {r7.ScannedInstances}/{r7.ScannedDatabases}");
+        Assert(r7.Sessions == 3 && r7.Records == 4 && r7.UnpricedRecords == 0,
+            $"expected 3 sessions / 4 deduped records / 0 unpriced, got {r7.Sessions}/{r7.Records}/{r7.UnpricedRecords}");
+        Assert(r7.ByAccount.Count == 2,
+            $"expected 2 merged accounts (EmailA merged across 2 instances + EmailB), got {r7.ByAccount.Count}");
+        Assert(r7.DailySeries.Count == 7, $"expected 7 continuous daily points, got {r7.DailySeries.Count}");
+
+        // Verify exact pricing math:
+        // Rec1 (sess-a1, >200k tier neon): 50k*4e-6 (0.20) + 200k*0.4e-6 (0.08) + 10k*20e-6 (0.20) = $0.48; savings = 200k*(4-0.4)e-6 = $0.72
+        // Rec2 (sess-a1, opus): 10k*5e-6 (0.05) + 40k*0.5e-6 (0.02) + 5k*6.25e-6 (0.03125) + 2k*25e-6 (0.05) = $0.15125; savings = 40k*(5-0.5)e-6 = $0.18
+        // Rec3 (sess-a2, base tier neon): 20k*2e-6 (0.04) + 80k*0.2e-6 (0.016) + 5k*10e-6 (0.05) = $0.106; savings = 80k*(2-0.2)e-6 = $0.144
+        // Rec4 (sess-b1, flash): 100k*0.3e-6 (0.03) + 20k*2.5e-6 (0.05) = $0.08; savings = $0
+        // Total = $0.81725, Savings = $1.044
+        const double expectedTotal = 0.48 + 0.15125 + 0.106 + 0.08;
+        const double expectedSavings = 0.72 + 0.18 + 0.144;
+        Assert(Math.Abs(r7.TotalCostUsd - expectedTotal) < 1e-6,
+            $"expected TotalCostUsd={expectedTotal:F6}, got {r7.TotalCostUsd:F6}");
+        Assert(Math.Abs(r7.CacheSavingsUsd - expectedSavings) < 1e-6,
+            $"expected CacheSavingsUsd={expectedSavings:F6}, got {r7.CacheSavingsUsd:F6}");
+        Assert(r7.Totals.UncachedInputTokens == 180_000 && r7.Totals.CachedInputTokens == 320_000 &&
+               r7.Totals.CacheCreationTokens == 5_000 && r7.Totals.OutputTokens == 37_000,
+            $"token totals mismatch: {r7.Totals}");
+
+        var acctA = r7.ByAccount.FirstOrDefault(a => a.AccountKey.Equals(EmailA, StringComparison.OrdinalIgnoreCase));
+        Assert(acctA is not null && acctA.Sessions == 2 && Math.Abs(acctA.CostUsd - (0.48 + 0.15125 + 0.106)) < 1e-6,
+            $"EmailA merged account summary mismatch: {acctA}");
+
+        // 2. Single-account filter (EmailA only)
+        var rSingle = await service.ComputeReportAsync(UsageTimeRange.Last7Days, filterEmail: EmailA);
+        Assert(rSingle.Sessions == 2 && rSingle.Records == 3 && rSingle.ByAccount.Count == 1,
+            $"single-account filter mismatch: sessions={rSingle.Sessions}, records={rSingle.Records}");
+        Assert(Math.Abs(rSingle.TotalCostUsd - (0.48 + 0.15125 + 0.106)) < 1e-6,
+            $"single-account cost mismatch: {rSingle.TotalCostUsd:F6}");
+
+        // 3. Today range (only Dec 01 opus record)
+        var rToday = await service.ComputeReportAsync(UsageTimeRange.Today);
+        Assert(rToday.Sessions == 1 && rToday.Records == 1 && Math.Abs(rToday.TotalCostUsd - 0.15125) < 1e-6,
+            $"Today filter mismatch: sessions={rToday.Sessions}, records={rToday.Records}, cost={rToday.TotalCostUsd:F6}");
+    }
+
+    private static async Task TestQuotaValueEstimationAsync(string root)
+    {
+        var estRoot = Path.Combine(root, "quota-value-test");
+        var paths = new AppPaths(Path.Combine(estRoot, "store"), Path.Combine(estRoot, "backups"));
+        paths.EnsureDirectories();
+        var t3UserData = Path.Combine(estRoot, "t3-userdata");
+        var providersDir = Path.Combine(t3UserData, "providers", "antigravity");
+        var fixedNow = new DateTimeOffset(2026, 12, 1, 15, 30, 0, TimeSpan.FromHours(8));
+
+        Directory.CreateDirectory(t3UserData);
+        File.WriteAllText(Path.Combine(t3UserData, "usage-model-rates.json"), JsonSerializer.Serialize(new
+        {
+            fetchedAtMs = fixedNow.ToUnixTimeMilliseconds(),
+            document = new Dictionary<string, object>
+            {
+                ["gemini-4-neon"] = new Dictionary<string, object>
+                {
+                    ["input_cost_per_token"] = 2.0e-6,
+                    ["output_cost_per_token"] = 10.0e-6,
+                    ["cache_read_input_token_cost"] = 0.2e-6,
+                },
+                ["claude-opus-4-6"] = new Dictionary<string, object>
+                {
+                    ["input_cost_per_token"] = 5.0e-6,
+                    ["output_cost_per_token"] = 25.0e-6,
+                    ["cache_read_input_token_cost"] = 0.5e-6,
+                },
+            },
+        }), Encoding.UTF8);
+
+        // EmailA spent $4.00 on gemini-4-neon (2M uncached * 2e-6 = $4.00) and $2.50 on claude-opus-4-6 (500k uncached * 5e-6 = $2.50) within current windows.
+        var instA = Path.Combine(providersDir, "qv111111", "antigravity-acp");
+        Directory.CreateDirectory(instA);
+        File.WriteAllText(Path.Combine(instA, "antigravity-oauth-token"),
+            JsonSerializer.Serialize(new { id_token_email = EmailA }));
+        var tsRecent = fixedNow.AddMinutes(-30);
+        WriteSyntheticConversationDb(
+            Path.Combine(instA, "conversations", "qv-a.db"),
+            genRows:
+            [
+                (1, PbGenMetaBlob("gemini-4-neon", 0, tsRecent, PbUsage(0, uncached: 2_000_000, output: 0, cacheCreate: 0, cached: 0, key11: "qv-g1"))),
+                (2, PbGenMetaBlob("claude-opus-4-6", 0, tsRecent, PbUsage(0, uncached: 500_000, output: 0, cacheCreate: 0, cached: 0, key11: "qv-c1"))),
+            ],
+            stepRows: []);
+
+        var store = new StateStore(paths);
+        // EmailA (Pro): gemini-5h=84% (used 16% -> implied full $25.00), gemini-weekly=96% (used 4% -> implied full $100.00), 3p-weekly=50% (used 50% -> implied full $5.00), 3p-5h=100% (capped by 3p-weekly avail $2.50!)
+        store.RecordDefaultObservation(new QueryObservation
+        {
+            Email = EmailA,
+            QuotaReady = true,
+            Snapshot = new QuotaSnapshot
+            {
+                CapturedAt = fixedNow.ToUniversalTime().ToString("O"),
+                PlanTier = "Google AI Pro",
+                Quota = new()
+                {
+                    ["gemini-5h"] = new() { RemainingFraction = 0.84, ResetTime = fixedNow.AddHours(4).ToUniversalTime().ToString("O") },
+                    ["gemini-weekly"] = new() { RemainingFraction = 0.96, ResetTime = fixedNow.AddDays(6).ToUniversalTime().ToString("O") },
+                    ["3p-weekly"] = new() { RemainingFraction = 0.50, ResetTime = fixedNow.AddDays(3).ToUniversalTime().ToString("O") },
+                    ["3p-5h"] = new() { RemainingFraction = 1.00, ResetTime = "1970-01-01T00:00:00Z" },
+                },
+            },
+        });
+        // EmailB (Pro, 100% full -> inherits same-tier peer calibration from EmailA!)
+        store.RecordDefaultObservation(new QueryObservation
+        {
+            Email = EmailB,
+            QuotaReady = true,
+            Snapshot = new QuotaSnapshot
+            {
+                CapturedAt = fixedNow.ToUniversalTime().ToString("O"),
+                PlanTier = "Google AI Pro",
+                Quota = new()
+                {
+                    ["gemini-5h"] = new() { RemainingFraction = 1.0, ResetTime = fixedNow.AddHours(5).ToUniversalTime().ToString("O") },
+                    ["gemini-weekly"] = new() { RemainingFraction = 1.0, ResetTime = fixedNow.AddDays(7).ToUniversalTime().ToString("O") },
+                    ["3p-weekly"] = new() { RemainingFraction = 1.0, ResetTime = "1970-01-01T00:00:00Z" },
+                    ["3p-5h"] = new() { RemainingFraction = 1.0, ResetTime = "1970-01-01T00:00:00Z" },
+                },
+            },
+        });
+        // EmailC (Ultra, no peers -> falls back to Ultra tier prior: gemini 125/525 + 3p 25/25 = 150/550)
+        store.RecordDefaultObservation(new QueryObservation
+        {
+            Email = EmailC,
+            QuotaReady = true,
+            Snapshot = new QuotaSnapshot
+            {
+                CapturedAt = fixedNow.ToUniversalTime().ToString("O"),
+                PlanTier = "Google AI Ultra",
+                Quota = new()
+                {
+                    ["gemini-5h"] = new() { RemainingFraction = 1.0, ResetTime = fixedNow.AddHours(5).ToUniversalTime().ToString("O") },
+                    ["gemini-weekly"] = new() { RemainingFraction = 0.5, ResetTime = fixedNow.AddDays(4).ToUniversalTime().ToString("O") },
+                },
+            },
+        });
+
+        using var logger = new SafeLogger(paths.LogsDirectory);
+        var svc = new UsageStatsService(paths, logger, t3UserDataDir: t3UserData, httpClient: null, nowProvider: () => fixedNow);
+        var res = await svc.RecalculateQuotaValuesAsync(store);
+
+        Assert(res.ContainsKey(EmailA) && res.ContainsKey(EmailB) && res.ContainsKey(EmailC), "all 3 accounts should have quota value estimates");
+
+        // EmailA: gemini avail5h=25*0.84=21.0, avail1w=100*0.96=96.0; 3p avail1w=5*0.5=2.5, avail5h=min(5*1.0, 2.5)=2.5 -> total 23.5/5h, 98.5/1w
+        var estA = res[EmailA];
+        Assert(estA.Source == "self", $"EmailA expected source=self, got {estA.Source}");
+        Assert(Math.Abs(estA.Available5hUsd - 23.5) < 0.05 && Math.Abs(estA.AvailableWeeklyUsd - 98.5) < 0.05,
+            $"EmailA expected 23.5/5h 98.5/1w, got {estA.Available5hUsd}/{estA.AvailableWeeklyUsd}");
+
+        // EmailB (100% Pro): inherits EmailA's calibrated Pro capacities (25+5=30/5h, 100+5=105/1w)
+        var estB = res[EmailB];
+        Assert(estB.Source == "tier_peer", $"EmailB expected source=tier_peer, got {estB.Source}");
+        Assert(Math.Abs(estB.Available5hUsd - 30.0) < 0.05 && Math.Abs(estB.AvailableWeeklyUsd - 105.0) < 0.05,
+            $"EmailB expected 30.0/5h 105.0/1w, got {estB.Available5hUsd}/{estB.AvailableWeeklyUsd}");
+
+        // EmailC (Ultra, gemini-only buckets): full 125/525, rem 1.0 / 0.5 -> avail 125.0/5h, 262.5/1w
+        var estC = res[EmailC];
+        Assert(estC.Source == "tier_prior", $"EmailC expected source=tier_prior, got {estC.Source}");
+        Assert(Math.Abs(estC.Available5hUsd - 125.0) < 0.05 && Math.Abs(estC.AvailableWeeklyUsd - 262.5) < 0.05,
+            $"EmailC expected 125.0/5h 262.5/1w, got {estC.Available5hUsd}/{estC.AvailableWeeklyUsd}");
+
+        // Verify persistence after EmailA resets back to 100% (remembers its own calibrated 30.0/5h 105.0/1w!)
+        var laterNow = fixedNow.AddHours(6);
+        store.RecordDefaultObservation(new QueryObservation
+        {
+            Email = EmailA,
+            QuotaReady = true,
+            Snapshot = new QuotaSnapshot
+            {
+                CapturedAt = laterNow.ToUniversalTime().ToString("O"),
+                PlanTier = "Google AI Pro",
+                Quota = new()
+                {
+                    ["gemini-5h"] = new() { RemainingFraction = 1.0, ResetTime = laterNow.AddHours(5).ToUniversalTime().ToString("O") },
+                    ["gemini-weekly"] = new() { RemainingFraction = 1.0, ResetTime = laterNow.AddDays(7).ToUniversalTime().ToString("O") },
+                    ["3p-weekly"] = new() { RemainingFraction = 1.0, ResetTime = "1970-01-01T00:00:00Z" },
+                    ["3p-5h"] = new() { RemainingFraction = 1.0, ResetTime = "1970-01-01T00:00:00Z" },
+                },
+            },
+        });
+        var svcLater = new UsageStatsService(paths, logger, t3UserDataDir: t3UserData, httpClient: null, nowProvider: () => laterNow);
+        var resLater = await svcLater.RecalculateQuotaValuesAsync(store);
+        Assert(resLater[EmailA].Source == "self" &&
+               Math.Abs(resLater[EmailA].Available5hUsd - 30.0) < 0.05 &&
+               Math.Abs(resLater[EmailA].AvailableWeeklyUsd - 105.0) < 0.05,
+            $"EmailA after reset should retain persisted self-calibration (30/105), got {resLater[EmailA].Available5hUsd}/{resLater[EmailA].AvailableWeeklyUsd}");
     }
 
     private sealed class FakeSlot : ICredentialSlot

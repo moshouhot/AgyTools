@@ -70,6 +70,10 @@ public sealed class AccountCardVm : INotifyPropertyChanged
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(UpdatedText)));
         }
     }
+    public string ValueEstimateText { get; init; } = "";
+    public string ValueEstimateTooltip { get; init; } = "";
+    public bool HasValueEstimate => !string.IsNullOrEmpty(ValueEstimateText);
+    public MediaBrush ValueEstimateBrush { get; init; } = UiFormatting.BrushMuted;
     public string? ErrorText { get; init; }
     public bool HasError => !string.IsNullOrEmpty(ErrorText);
     public bool HasVerificationUrl { get; init; }
@@ -98,6 +102,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private readonly SafeLogger _logger;
     private readonly QuotaAlertTracker _alerts;
     private readonly ProcessRuntimeService _processRuntime;
+    private readonly UsageStatsService _usageStats;
     private readonly Action<string> _setHostStatus;
     private readonly Action<string, string, bool> _showToast;
     private readonly Func<Window?> _ownerWindow;
@@ -124,6 +129,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private List<AccountCardVm> _currentCards = [];
     private int _consecutiveFailures;
     private DateTimeOffset _nextAutoDue = DateTimeOffset.MaxValue;
+    private bool _quotaValueRecalcRunning;
+    private bool _quotaValueRecalcPending;
 
     public bool IsBusy => _busy;
     private bool CanStartUserAction => (!_busy || _refreshActive) && !_preempting && !_confirmingSwitch;
@@ -132,7 +139,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         StateStore store, IAgyCliService cli, ProfileService profiles, TransferService transfer,
         QueryInterval interval, SafeLogger logger, QuotaAlertTracker alerts,
         Action<string> setHostStatus, Action<string, string, bool> showToast,
-        Func<Window?> ownerWindow, bool smoke = false, ProcessRuntimeService? processRuntime = null)
+        Func<Window?> ownerWindow, bool smoke = false, ProcessRuntimeService? processRuntime = null,
+        UsageStatsService? usageStats = null)
     {
         InitializeComponent();
         _store = store;
@@ -143,6 +151,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         _logger = logger;
         _alerts = alerts;
         _processRuntime = processRuntime ?? new ProcessRuntimeService(logger);
+        _usageStats = usageStats ?? new UsageStatsService(store.Paths, logger);
         _setHostStatus = setHostStatus;
         _showToast = showToast;
         _ownerWindow = ownerWindow;
@@ -166,6 +175,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
         RenderView();
         if (_smoke) return;
+        ScheduleQuotaValueRecalc();
 
         // Probe local CLI version without triggering quota queries
         try
@@ -593,6 +603,9 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 CanAutoRefresh = canAutoCard,
                 IsRefreshing = isRefreshing,
                 WaitingGap = _waitingGap,
+                ValueEstimateText = UiFormatting.FormatQuotaValueCompact(acc.QuotaValue),
+                ValueEstimateTooltip = UiFormatting.FormatQuotaValueTooltip(acc.QuotaValue),
+                ValueEstimateBrush = UiFormatting.QuotaValueBrush(acc.QuotaValue),
                 ErrorText = string.IsNullOrEmpty(errCode) ? null : UiFormatting.ErrorText(errCode),
                 HasVerificationUrl = !string.IsNullOrEmpty(vUrl),
                 ShowRetryButton = !string.IsNullOrEmpty(errCode) && (hasProf || isCurrent),
@@ -816,6 +829,43 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             _opCts?.Dispose();
             _opCts = null;
             RenderView();
+            ScheduleQuotaValueRecalc();
+        }
+    }
+
+    private void ScheduleQuotaValueRecalc()
+    {
+        if (_smoke) return;
+        if (_quotaValueRecalcRunning)
+        {
+            _quotaValueRecalcPending = true;
+            return;
+        }
+        _ = RunQuotaValueRecalcLoopAsync();
+    }
+
+    private async Task RunQuotaValueRecalcLoopAsync()
+    {
+        _quotaValueRecalcRunning = true;
+        try
+        {
+            do
+            {
+                _quotaValueRecalcPending = false;
+                try
+                {
+                    await _usageStats.RecalculateQuotaValuesAsync(_store);
+                    await Dispatcher.InvokeAsync(RenderView);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"quota value recalculation skipped: {ex.Message}");
+                }
+            } while (_quotaValueRecalcPending);
+        }
+        finally
+        {
+            _quotaValueRecalcRunning = false;
         }
     }
 
@@ -828,6 +878,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             _eligibilityShown.RemoveWhere(k => k.Email.Equals(item.Email, StringComparison.OrdinalIgnoreCase));
             var acc = _store.ListAccounts().FirstOrDefault(a => a.Email.Equals(item.Email, StringComparison.OrdinalIgnoreCase));
             if (acc?.Snapshot is not null) CheckQuotaAlerts(item.Email, acc.Snapshot);
+            ScheduleQuotaValueRecalc();
         }
         else if (item.Status != "skipped")
         {
@@ -1016,12 +1067,18 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         else await RefreshRoundAsync(force: true, automatic: false);
     }
 
+    private void AllUsageStats_OnClick(object sender, RoutedEventArgs e)
+    {
+        var win = new UsageStatsWindow(_usageStats) { Owner = _ownerWindow() };
+        win.ShowDialog();
+    }
+
     private void DetailsCard_OnClick(object sender, RoutedEventArgs e)
     {
         if (sender is not WpfButton { Tag: string email }) return;
         var acc = _store.ListAccounts().FirstOrDefault(a => a.Email.Equals(email, StringComparison.OrdinalIgnoreCase));
-        if (acc?.Snapshot is null) return;
-        var win = new DetailsWindow(acc) { Owner = _ownerWindow() };
+        if (acc is null) return;
+        var win = new DetailsWindow(acc, _usageStats) { Owner = _ownerWindow() };
         win.ShowDialog();
     }
 

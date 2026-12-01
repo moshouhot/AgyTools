@@ -143,6 +143,7 @@ public sealed class StateStore
                 Alias = entry.Alias,
                 FirstSeen = string.IsNullOrWhiteSpace(entry.FirstSeen) ? NowStamp() : entry.FirstSeen,
                 Snapshot = entry.Snapshot,
+                QuotaValue = entry.QuotaValue,
             });
             doc.RemovedEmails.Remove(key);
             return key;

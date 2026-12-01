@@ -37,6 +37,7 @@ public static class ShellSmoke
         using var http = new HttpClient(noNet);
         var notify = new NotificationService(store, http);
         var interval = new QueryInterval(store);
+        var usageStats = new UsageStatsService(paths, logger, t3UserDataDir: Path.Combine(root, "empty-t3"), httpClient: null);
 
         // Seed realistic synthetic accounts & 5 quota buckets
         var nowIso = DateTimeOffset.UtcNow.AddMinutes(-3).ToString("O");
@@ -78,6 +79,23 @@ public static class ShellSmoke
         });
         store.Mutate(doc =>
         {
+            var personal = doc.Accounts.FirstOrDefault(a => a.Email == "personal@example.test");
+            if (personal is not null)
+            {
+                personal.QuotaValue = new AccountQuotaValueEstimate
+                {
+                    Available5hUsd = 22.0,
+                    AvailableWeeklyUsd = 100.8,
+                    Full5hUsd = 30.0,
+                    FullWeeklyUsd = 110.0,
+                    GeminiAvailable5hUsd = 22.0,
+                    GeminiAvailableWeeklyUsd = 100.8,
+                    ThirdPartyAvailable5hUsd = 0.0,
+                    ThirdPartyAvailableWeeklyUsd = 0.0,
+                    Source = "self",
+                    ComputedAt = nowIso,
+                };
+            }
             var studio = doc.Accounts.FirstOrDefault(a => a.Email == "studio@example.test");
             if (studio is not null)
             {
@@ -91,6 +109,17 @@ public static class ShellSmoke
                         ["gemini-weekly"] = new() { RemainingFraction = 0.75, ResetTime = resetWk },
                     },
                 };
+                studio.QuotaValue = new AccountQuotaValueEstimate
+                {
+                    Available5hUsd = 125.0,
+                    AvailableWeeklyUsd = 393.8,
+                    Full5hUsd = 125.0,
+                    FullWeeklyUsd = 525.0,
+                    GeminiAvailable5hUsd = 125.0,
+                    GeminiAvailableWeeklyUsd = 393.8,
+                    Source = "tier_prior",
+                    ComputedAt = nowIso,
+                };
             }
         });
         store.BindConversation("71fa162c-6eee-4ed8-a820-9590ed3c11cf", "核心开发对话");
@@ -99,7 +128,7 @@ public static class ShellSmoke
         PresentationTraceSources.DataBindingSource.Listeners.Add(bindingErrors);
         PresentationTraceSources.DataBindingSource.Switch.Level = SourceLevels.Error;
 
-        var window = new ShellWindow(store, cli, profiles, transfer, updater, notify, interval, logger, () => { }, smoke: true);
+        var window = new ShellWindow(store, cli, profiles, transfer, updater, notify, interval, logger, () => { }, smoke: true, usageStats: usageStats);
         try
         {
             window.Updates.SetSmokeVersion("1.5.15", @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe", verified: true);
@@ -147,6 +176,117 @@ public static class ShellSmoke
             finally
             {
                 warnDlg.Close();
+            }
+
+            // Render UsageStatsWindow (All Accounts) and DetailsWindow (Single Account with Tabs) at 1.0x and 1.5x DPI.
+            var syntheticAllReport = new UsageStatsReport(
+                Range: UsageTimeRange.Last7Days,
+                FilterEmail: null,
+                SinceDay: "2026-11-25",
+                UntilDay: "2026-12-01",
+                Sessions: 84,
+                Records: 1420,
+                UnpricedRecords: 0,
+                Totals: new UsageTokenTotals(72_300_000, 942_000_000, 1_800_000, 8_030_000, 2_100_000),
+                TotalCostUsd: 436.07,
+                InputCostUsd: 192.56,
+                CacheReadCostUsd: 129.96,
+                CacheWriteCostUsd: 1.82,
+                OutputCostUsd: 111.73,
+                CacheSavingsUsd: 2469.05,
+                DailySeries:
+                [
+                    new DailyUsagePoint("2026-11-25", "11月25日", 4.20, 11_000_000, 3),
+                    new DailyUsagePoint("2026-11-26", "11月26日", 41.50, 118_000_000, 11),
+                    new DailyUsagePoint("2026-11-27", "11月27日", 43.10, 121_000_000, 10),
+                    new DailyUsagePoint("2026-11-28", "11月28日", 114.80, 278_000_000, 21),
+                    new DailyUsagePoint("2026-11-29", "11月29日", 102.40, 244_000_000, 18),
+                    new DailyUsagePoint("2026-11-30", "11月30日", 110.90, 212_000_000, 15),
+                    new DailyUsagePoint("2026-12-01", "12月1日", 19.17, 40_130_000, 6),
+                ],
+                ByAccount:
+                [
+                    new AccountUsageSummary(
+                        "personal@example.test", "personal@example.test", 54,
+                        new UsageTokenTotals(46_800_000, 612_000_000, 1_200_000, 5_100_000, 1_300_000),
+                        288.42, 1620.15, 66.1, "gemini-4-neon"),
+                    new AccountUsageSummary(
+                        "studio@example.test", "studio@example.test", 30,
+                        new UsageTokenTotals(25_500_000, 330_000_000, 600_000, 2_930_000, 800_000),
+                        147.65, 848.90, 33.9, "claude-opus-4-6"),
+                ],
+                ByModel:
+                [
+                    new ModelUsageSummary(
+                        "gemini-4-neon", "gemini-4-neon", 51,
+                        new UsageTokenTotals(48_200_000, 665_000_000, 0, 5_120_000, 1_500_000),
+                        268.40, 1680.20, 61.6, false),
+                    new ModelUsageSummary(
+                        "claude-opus-4-6", "claude-opus-4-6", 21,
+                        new UsageTokenTotals(16_400_000, 205_000_000, 1_800_000, 1_910_000, 480_000),
+                        139.85, 682.40, 32.1, false),
+                    new ModelUsageSummary(
+                        "gemini-3.5-flash", "gemini-3.5-flash", 12,
+                        new UsageTokenTotals(7_700_000, 72_000_000, 0, 1_000_000, 120_000),
+                        27.82, 106.45, 6.4, false),
+                ],
+                ScannedDatabases: 84,
+                ScannedInstances: 3,
+                PricingSource: "LiteLLM 本地缓存",
+                PricingUpdatedAt: DateTimeOffset.Now.AddHours(-2),
+                Warnings: []);
+
+            var usageAllWin = new UsageStatsWindow(syntheticAllReport) { Owner = window };
+            try
+            {
+                usageAllWin.Show();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                usageAllWin.UpdateLayout();
+                foreach (var scale in new[] { 1.0, 1.5 })
+                    Capture(usageAllWin, Path.Combine(output, $"usage-all-{scale:0.0}.png"), scale);
+            }
+            finally
+            {
+                usageAllWin.Close();
+            }
+
+            var personalEntry = store.ListAccounts().First(a => a.Email == "personal@example.test");
+            var syntheticSingleReport = syntheticAllReport with
+            {
+                FilterEmail = personalEntry.Email,
+                Sessions = 54,
+                TotalCostUsd = 288.42,
+                InputCostUsd = 128.10,
+                CacheReadCostUsd = 86.22,
+                CacheWriteCostUsd = 1.20,
+                OutputCostUsd = 72.90,
+                CacheSavingsUsd = 1620.15,
+                Totals = new UsageTokenTotals(46_800_000, 612_000_000, 1_200_000, 5_100_000, 1_300_000),
+                ByAccount = [syntheticAllReport.ByAccount[0]],
+                ByModel =
+                [
+                    new ModelUsageSummary(
+                        "gemini-4-neon", "gemini-4-neon", 36,
+                        new UsageTokenTotals(34_200_000, 468_000_000, 0, 3_620_000, 960_000),
+                        196.32, 1188.45, 68.1, false),
+                    new ModelUsageSummary(
+                        "claude-opus-4-6", "claude-opus-4-6", 18,
+                        new UsageTokenTotals(12_600_000, 144_000_000, 1_200_000, 1_480_000, 340_000),
+                        92.10, 431.70, 31.9, false),
+                ],
+            };
+            var detailsWin = new DetailsWindow(personalEntry, syntheticSingleReport) { Owner = window };
+            try
+            {
+                detailsWin.Show();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                detailsWin.UpdateLayout();
+                foreach (var scale in new[] { 1.0, 1.5 })
+                    Capture(detailsWin, Path.Combine(output, $"details-{scale:0.0}.png"), scale);
+            }
+            finally
+            {
+                detailsWin.Close();
             }
 
             using (var inst = new HostSingleInstance(Path.Combine(root, "mutex-check")))

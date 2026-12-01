@@ -177,4 +177,48 @@ public static class UiFormatting
         var n = isReset ? (int)Math.Ceiling(sec / div) : (int)Math.Floor(sec / div);
         return isReset ? $"约 {n} {unit}后重置" : $"{n} {unit}前更新";
     }
+
+    public static string FormatShortUsd(double usd)
+    {
+        var v = Math.Max(0, usd);
+        return v >= 1000.0
+            ? $"${v.ToString("0", System.Globalization.CultureInfo.InvariantCulture)}"
+            : $"${v.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}";
+    }
+
+    public static string FormatQuotaValueCompact(AccountQuotaValueEstimate? est) =>
+        est is null ? "" : $"{FormatShortUsd(est.Available5hUsd)}/5h {FormatShortUsd(est.AvailableWeeklyUsd)}/1w";
+
+    public static string FormatQuotaValueTooltip(AccountQuotaValueEstimate? est)
+    {
+        if (est is null) return "";
+        var sourceLabel = est.Source switch
+        {
+            "self" => "本账号实测校准（按本机 T3 消耗与额度扣减自动推算）",
+            "tier_peer" => "同套餐账号实测均值（待本账号产生消耗后自动细化）",
+            _ => "套餐参考基准（刷新并产生消耗后将自动校准）",
+        };
+        var lines = new List<string>
+        {
+            $"预估剩余可用价值：5h 约 {FormatShortUsd(est.Available5hUsd)} · 1周 约 {FormatShortUsd(est.AvailableWeeklyUsd)}",
+            $"满额折算预估：5h 约 {FormatShortUsd(est.Full5hUsd)} · 1周 约 {FormatShortUsd(est.FullWeeklyUsd)}",
+        };
+        var poolParts = new List<string>();
+        if (est.GeminiAvailable5hUsd > 0 || est.GeminiAvailableWeeklyUsd > 0)
+            poolParts.Add($"Gemini {FormatShortUsd(est.GeminiAvailable5hUsd)}/5h · {FormatShortUsd(est.GeminiAvailableWeeklyUsd)}/1w");
+        if (est.ThirdPartyAvailable5hUsd > 0 || est.ThirdPartyAvailableWeeklyUsd > 0)
+            poolParts.Add($"Claude/GPT {FormatShortUsd(est.ThirdPartyAvailable5hUsd)}/5h · {FormatShortUsd(est.ThirdPartyAvailableWeeklyUsd)}/1w");
+        if (poolParts.Count > 0)
+            lines.Add("分池剩余：" + string.Join(" | ", poolParts));
+        lines.Add($"测算依据：{sourceLabel}");
+        return string.Join("\n", lines);
+    }
+
+    private static readonly MediaBrush BrushValueNormal = new SolidColorBrush(MediaColor.FromRgb(0x47, 0x54, 0x67));
+    private static readonly MediaBrush BrushValueDepleted = new SolidColorBrush(MediaColor.FromRgb(0xB4, 0x53, 0x09));
+
+    public static MediaBrush QuotaValueBrush(AccountQuotaValueEstimate? est) =>
+        est is not null && est.AvailableWeeklyUsd <= 0.05 && est.Available5hUsd <= 0.05
+            ? BrushValueDepleted
+            : BrushValueNormal;
 }

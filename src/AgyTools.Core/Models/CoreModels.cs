@@ -16,7 +16,7 @@ public class DomainException : Exception
 
 public static class AppConstants
 {
-    public const string Version = "1.2.7";
+    public const string Version = "1.2.8";
     public const string CredentialTarget = "gemini:antigravity";
     public const string WindowsLoginFormat = "agytools.windows-login.v1";
     public const string DpapiProfileFormat = "agytools.dpapi-profile.v1";
@@ -66,6 +66,70 @@ public sealed class QuotaSnapshot
     public Dictionary<string, QuotaBucket> Quota { get; set; } = new(StringComparer.Ordinal);
 }
 
+public sealed class BucketCapacitySample
+{
+    [JsonPropertyName("prior_full_usd")]
+    public double PriorFullUsd { get; set; }
+
+    [JsonPropertyName("prior_weight")]
+    public double PriorWeight { get; set; }
+
+    [JsonPropertyName("last_reset_time")]
+    public string? LastResetTime { get; set; }
+
+    [JsonPropertyName("last_window_usd")]
+    public double LastWindowUsd { get; set; }
+
+    [JsonPropertyName("last_window_weight")]
+    public double LastWindowWeight { get; set; }
+
+    [JsonPropertyName("updated_at")]
+    public string UpdatedAt { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public double TotalWeight => PriorWeight + LastWindowWeight;
+
+    [JsonIgnore]
+    public double EffectiveFullUsd =>
+        TotalWeight > 0 ? (PriorFullUsd * PriorWeight + LastWindowUsd * LastWindowWeight) / TotalWeight : 0;
+}
+
+public sealed class AccountQuotaValueEstimate
+{
+    [JsonPropertyName("available_5h_usd")]
+    public double Available5hUsd { get; set; }
+
+    [JsonPropertyName("available_weekly_usd")]
+    public double AvailableWeeklyUsd { get; set; }
+
+    [JsonPropertyName("full_5h_usd")]
+    public double Full5hUsd { get; set; }
+
+    [JsonPropertyName("full_weekly_usd")]
+    public double FullWeeklyUsd { get; set; }
+
+    [JsonPropertyName("gemini_avail_5h_usd")]
+    public double GeminiAvailable5hUsd { get; set; }
+
+    [JsonPropertyName("gemini_avail_weekly_usd")]
+    public double GeminiAvailableWeeklyUsd { get; set; }
+
+    [JsonPropertyName("third_party_avail_5h_usd")]
+    public double ThirdPartyAvailable5hUsd { get; set; }
+
+    [JsonPropertyName("third_party_avail_weekly_usd")]
+    public double ThirdPartyAvailableWeeklyUsd { get; set; }
+
+    [JsonPropertyName("source")]
+    public string Source { get; set; } = string.Empty;
+
+    [JsonPropertyName("computed_at")]
+    public string ComputedAt { get; set; } = string.Empty;
+
+    [JsonPropertyName("calibrations")]
+    public Dictionary<string, BucketCapacitySample> Calibrations { get; set; } = new(StringComparer.Ordinal);
+}
+
 public sealed class AccountEntry
 {
     [JsonPropertyName("email")]
@@ -79,6 +143,9 @@ public sealed class AccountEntry
 
     [JsonPropertyName("snapshot")]
     public QuotaSnapshot? Snapshot { get; set; }
+
+    [JsonPropertyName("quota_value")]
+    public AccountQuotaValueEstimate? QuotaValue { get; set; }
 }
 
 public sealed class DefaultObservationRecord

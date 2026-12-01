@@ -121,9 +121,21 @@
             </Grid>
           </Border>
 
-          <!-- Update time + Next refresh countdown (full width, matching CodexTools) -->
-          <TextBlock Grid.Row="3" Margin="0,8,0,0" Text="{Binding UpdatedText}" Foreground="{StaticResource UiSubtleBrush}"
-                     FontSize="11" TextTrimming="CharacterEllipsis" ToolTip="{Binding UpdatedText}" />
+          <!-- Update time + Next refresh countdown (left) & Estimated 5h/1w available price (right) -->
+          <Grid Grid.Row="3" Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="{Binding UpdatedText}" Foreground="{StaticResource UiSubtleBrush}"
+                       FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                       ToolTip="{Binding UpdatedText}" />
+            <TextBlock Grid.Column="1" Margin="8,0,0,0" Text="{Binding ValueEstimateText}"
+                       Foreground="{Binding ValueEstimateBrush}" FontSize="11" FontWeight="SemiBold"
+                       VerticalAlignment="Center" HorizontalAlignment="Right"
+                       Visibility="{Binding HasValueEstimate, Converter={StaticResource BoolToVis}}"
+                       ToolTip="{Binding ValueEstimateTooltip}" />
+          </Grid>
 
           <!-- Footer actions (Clean CodexTools layout: [重试] 用量详情 切换到此账号 ···) -->
           <StackPanel Grid.Row="4" Margin="0,10,0,0" Orientation="Horizontal" HorizontalAlignment="Right">
@@ -131,7 +143,7 @@
                     Visibility="{Binding ShowRetryButton, Converter={StaticResource BoolToVis}}"
                     IsEnabled="{Binding CanRefreshCard}" Tag="{Binding Email}" Click="RefreshCard_OnClick" />
             <Button Style="{StaticResource CommonButton}" Content="用量详情" Padding="10,5" MinHeight="30"
-                    IsEnabled="{Binding HasQuota}" Tag="{Binding Email}" Click="DetailsCard_OnClick" />
+                    Tag="{Binding Email}" Click="DetailsCard_OnClick" />
             <Button Style="{StaticResource PrimaryButton}" Content="{Binding PrimaryActionLabel}" Padding="12,5" MinHeight="30"
                     Visibility="{Binding ShowPrimaryAction, Converter={StaticResource BoolToVis}}"
                     IsEnabled="{Binding CanPrimaryAction}" Tag="{Binding Email}" Click="PrimaryCardAction_OnClick" />
@@ -152,6 +164,7 @@
       </Grid.ColumnDefinitions>
       <TextBlock Text="AGY 账号管理" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" VerticalAlignment="Center" />
       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+        <Button x:Name="AllUsageStatsButton" Style="{StaticResource CommonButton}" Content="所有账号用量统计" Click="AllUsageStats_OnClick" />
         <Button x:Name="RefreshAllButton" Style="{StaticResource PrimaryButton}" Content="刷新额度" Click="RefreshAll_OnClick" />
         <Button x:Name="AddLoginButton" Style="{StaticResource CommonButton}" Content="＋ 登录新账号" Click="AddLogin_OnClick" />
         <Button x:Name="ExportAccountsButton" Style="{StaticResource CommonButton}" Content="导出" Click="ExportAccounts_OnClick" />

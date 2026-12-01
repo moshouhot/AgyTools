@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Windows;
 using AgyTools.Core.Services;
 using AgyTools.Desktop.Views;
@@ -8,6 +9,7 @@ public partial class App : System.Windows.Application
 {
     private HostSingleInstance? _single;
     private SafeLogger? _logger;
+    private HttpClient? _usageHttp;
     private ShellWindow? _window;
     private bool _exiting;
 
@@ -77,8 +79,10 @@ public partial class App : System.Windows.Application
             var updater = new UpdaterService(store, cli, _logger);
             var notify = new NotificationService(store);
             var interval = new QueryInterval(store);
+            _usageHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            var usageStats = new UsageStatsService(paths, _logger, httpClient: _usageHttp);
 
-            _window = new ShellWindow(store, cli, profiles, transfer, updater, notify, interval, _logger, ExitApplication);
+            _window = new ShellWindow(store, cli, profiles, transfer, updater, notify, interval, _logger, ExitApplication, usageStats: usageStats);
             MainWindow = _window;
             _window.AttachTray();
             _single.Listen(Dispatcher, () => _window.ShowPage());
@@ -104,6 +108,7 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _usageHttp?.Dispose();
         _logger?.Dispose();
         _single?.Dispose();
         base.OnExit(e);

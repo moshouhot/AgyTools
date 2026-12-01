@@ -28,7 +28,7 @@ public partial class ShellWindow : Window
     public ShellWindow(
         StateStore store, IAgyCliService cli, ProfileService profiles, TransferService transfer,
         UpdaterService updater, NotificationService notify, QueryInterval interval, SafeLogger logger,
-        Action exitApp, bool smoke = false)
+        Action exitApp, bool smoke = false, UsageStatsService? usageStats = null)
     {
         InitializeComponent();
         _store = store;
@@ -41,7 +41,7 @@ public partial class ShellWindow : Window
 
         var alerts = new QuotaAlertTracker();
         Accounts = new AccountsPage(store, cli, profiles, transfer, interval, logger, alerts,
-            SetHostStatus, ShowToast, () => this, smoke);
+            SetHostStatus, ShowToast, () => this, smoke, usageStats: usageStats);
         Updates = new UpdatesPage(store, cli, updater, logger, SetHostStatus, () => this, () => Accounts.IsBusy, smoke);
         Telegram = new TelegramPage(store, notify, SetHostStatus, () => this, smoke);
         Settings = new SettingsPage(store, logger, () => Accounts.ReloadFromStore(), SetHostStatus, () => this, smoke);
