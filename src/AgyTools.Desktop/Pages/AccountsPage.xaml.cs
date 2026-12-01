@@ -74,6 +74,7 @@ public sealed class AccountCardVm : INotifyPropertyChanged
     public string ValueEstimateTooltip { get; init; } = "";
     public bool HasValueEstimate => !string.IsNullOrEmpty(ValueEstimateText);
     public MediaBrush ValueEstimateBrush { get; init; } = UiFormatting.BrushMuted;
+    public FontWeight ValueEstimateFontWeight { get; init; } = FontWeights.Normal;
     public string? ErrorText { get; init; }
     public bool HasError => !string.IsNullOrEmpty(ErrorText);
     public bool HasVerificationUrl { get; init; }
@@ -606,6 +607,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 ValueEstimateText = UiFormatting.FormatQuotaValueCompact(acc.QuotaValue),
                 ValueEstimateTooltip = UiFormatting.FormatQuotaValueTooltip(acc.QuotaValue),
                 ValueEstimateBrush = UiFormatting.QuotaValueBrush(acc.QuotaValue),
+                ValueEstimateFontWeight = UiFormatting.QuotaValueFontWeight(acc.QuotaValue),
                 ErrorText = string.IsNullOrEmpty(errCode) ? null : UiFormatting.ErrorText(errCode),
                 HasVerificationUrl = !string.IsNullOrEmpty(vUrl),
                 ShowRetryButton = !string.IsNullOrEmpty(errCode) && (hasProf || isCurrent),

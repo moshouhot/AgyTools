@@ -131,7 +131,7 @@
                        FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                        ToolTip="{Binding UpdatedText}" />
             <TextBlock Grid.Column="1" Margin="8,0,0,0" Text="{Binding ValueEstimateText}"
-                       Foreground="{Binding ValueEstimateBrush}" FontSize="11" FontWeight="SemiBold"
+                       Foreground="{Binding ValueEstimateBrush}" FontSize="11" FontWeight="{Binding ValueEstimateFontWeight}"
                        VerticalAlignment="Center" HorizontalAlignment="Right"
                        Visibility="{Binding HasValueEstimate, Converter={StaticResource BoolToVis}}"
                        ToolTip="{Binding ValueEstimateTooltip}" />

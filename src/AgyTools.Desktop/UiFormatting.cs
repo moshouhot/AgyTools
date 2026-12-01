@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Media;
 using AgyTools.Core.Models;
 using MediaBrush = System.Windows.Media.Brush;
@@ -195,7 +196,7 @@ public static class UiFormatting
         var sourceLabel = est.Source switch
         {
             "self" => "本账号实测校准（按本机 T3 消耗与额度扣减自动推算）",
-            "tier_peer" => "同套餐账号实测均值（待本账号产生消耗后自动细化）",
+            "tier_peer" => "同套餐账号实测中位数（待本账号产生消耗后自动细化）",
             _ => "套餐参考基准（刷新并产生消耗后将自动校准）",
         };
         var lines = new List<string>
@@ -214,11 +215,23 @@ public static class UiFormatting
         return string.Join("\n", lines);
     }
 
-    private static readonly MediaBrush BrushValueNormal = new SolidColorBrush(MediaColor.FromRgb(0x47, 0x54, 0x67));
-    private static readonly MediaBrush BrushValueDepleted = new SolidColorBrush(MediaColor.FromRgb(0xB4, 0x53, 0x09));
+    private static readonly MediaBrush BrushValueCalibrated = Freeze(MediaColor.FromRgb(0x47, 0x54, 0x67));
+    private static readonly MediaBrush BrushValueEstimated = Freeze(MediaColor.FromRgb(0x98, 0xA2, 0xB3));
+    private static readonly MediaBrush BrushValueDepleted = Freeze(MediaColor.FromRgb(0xB4, 0x53, 0x09));
 
-    public static MediaBrush QuotaValueBrush(AccountQuotaValueEstimate? est) =>
-        est is not null && est.AvailableWeeklyUsd <= 0.05 && est.Available5hUsd <= 0.05
-            ? BrushValueDepleted
-            : BrushValueNormal;
+    public static MediaBrush QuotaValueBrush(AccountQuotaValueEstimate? est)
+    {
+        if (est is null) return BrushValueEstimated;
+        if (est.AvailableWeeklyUsd <= 0.05 && est.Available5hUsd <= 0.05)
+            return BrushValueDepleted;
+        return string.Equals(est.Source, "self", StringComparison.OrdinalIgnoreCase)
+            ? BrushValueCalibrated
+            : BrushValueEstimated;
+    }
+
+    public static FontWeight QuotaValueFontWeight(AccountQuotaValueEstimate? est) =>
+        est is not null && (string.Equals(est.Source, "self", StringComparison.OrdinalIgnoreCase) ||
+            (est.AvailableWeeklyUsd <= 0.05 && est.Available5hUsd <= 0.05))
+            ? FontWeights.SemiBold
+            : FontWeights.Normal;
 }
