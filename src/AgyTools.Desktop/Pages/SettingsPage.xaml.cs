@@ -35,6 +35,7 @@ public partial class SettingsPage : System.Windows.Controls.UserControl
         TrayCheck.IsChecked = prefs.MinimizeToTray;
         AlertsCheck.IsChecked = prefs.QuotaAlertsEnabled;
         AutoRefreshCheck.IsChecked = prefs.AutoRefreshEnabled;
+        SkipStarterAutoRefreshCheck.IsChecked = prefs.SkipStarterAutoRefresh;
         RefreshMinutesBox.Text = prefs.AutoRefreshMinutes.ToString();
         OrderFixedRadio.IsChecked = prefs.OrderMode != "current_first";
         OrderCurrentRadio.IsChecked = prefs.OrderMode == "current_first";
@@ -65,6 +66,7 @@ public partial class SettingsPage : System.Windows.Controls.UserControl
             doc.Preferences.MinimizeToTray = TrayCheck.IsChecked == true;
             doc.Preferences.QuotaAlertsEnabled = AlertsCheck.IsChecked == true;
             doc.Preferences.AutoRefreshEnabled = AutoRefreshCheck.IsChecked == true;
+            doc.Preferences.SkipStarterAutoRefresh = SkipStarterAutoRefreshCheck.IsChecked == true;
             doc.Preferences.OrderMode = OrderCurrentRadio.IsChecked == true ? "current_first" : "fixed";
         });
         _onPrefsChanged();

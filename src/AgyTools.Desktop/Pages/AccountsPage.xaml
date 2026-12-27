@@ -5,7 +5,11 @@
              SnapsToDevicePixels="True">
   <UserControl.Resources>
     <DataTemplate x:Key="AccountCardTemplate">
-      <Border Margin="0,0,10,10" CornerRadius="8">
+      <Grid Margin="0,0,10,10">
+      <!-- Landing slot behind the dimmed card while it is being dragged -->
+      <Rectangle Stroke="#3B82F6" StrokeThickness="2" StrokeDashArray="4 3" RadiusX="8" RadiusY="8" Fill="#EEF5FF"
+                 IsHitTestVisible="False" Visibility="{Binding IsDragSource, Converter={StaticResource BoolToVis}}" />
+      <Border x:Name="CardRoot" CornerRadius="8">
         <Border.Style>
           <Style TargetType="Border">
             <Setter Property="Background" Value="White" />
@@ -29,10 +33,24 @@
                 </MultiDataTrigger.Conditions>
                 <Setter Property="Background" Value="#EAF2FF" />
               </MultiDataTrigger>
+              <!-- Declared last so the landing slot shows through current/hover styling -->
+              <DataTrigger Binding="{Binding IsDragSource}" Value="True">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+              </DataTrigger>
             </Style.Triggers>
           </Style>
         </Border.Style>
         <Grid>
+          <Grid.Style>
+            <Style TargetType="Grid">
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding IsDragSource}" Value="True">
+                  <Setter Property="Opacity" Value="0.22" />
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </Grid.Style>
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -41,27 +59,86 @@
             <RowDefinition Height="Auto" />
           </Grid.RowDefinitions>
 
-          <!-- Header (Email-first, matching CodexTools) -->
+          <!-- Header (Email + Tier left, inline Note centered, Status badges right) -->
           <StackPanel>
             <Grid>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
-              <Grid HorizontalAlignment="Left" VerticalAlignment="Center">
+              <Grid VerticalAlignment="Center">
                 <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="{Binding TitleText}" ToolTip="{Binding Email}" FontSize="15" FontWeight="SemiBold"
-                           Foreground="{StaticResource UiTextBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                <Border Grid.Column="1" Padding="7,2" Margin="8,0,0,0" CornerRadius="4" VerticalAlignment="Center"
-                        Background="{Binding PlanBadgeBg}" ToolTip="{Binding PlanTooltip}"
-                        Visibility="{Binding HasPlanBadge, Converter={StaticResource BoolToVis}}">
-                  <TextBlock Text="{Binding PlanBadgeText}" Foreground="{Binding PlanBadgeFg}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
-                </Border>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding TitleText}" ToolTip="{Binding Email}" FontSize="15" FontWeight="SemiBold"
+                             Foreground="{StaticResource UiTextBrush}" TextTrimming="CharacterEllipsis"
+                             MaxWidth="215" VerticalAlignment="Center" />
+                  <Border Padding="7,2" Margin="8,0,0,0" CornerRadius="4" VerticalAlignment="Center"
+                          Background="{Binding PlanBadgeBg}" ToolTip="{Binding PlanTooltip}"
+                          Visibility="{Binding HasPlanBadge, Converter={StaticResource BoolToVis}}">
+                    <TextBlock Text="{Binding PlanBadgeText}" Foreground="{Binding PlanBadgeFg}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                  </Border>
+                </StackPanel>
+
+                <!-- Centered inline editable note -->
+                <Grid Grid.Column="1" Margin="8,0,4,0" VerticalAlignment="Center" MinWidth="44">
+                  <Border x:Name="NoteDisplayHost" CornerRadius="4" MinHeight="22" Padding="6,2"
+                          Cursor="IBeam" VerticalAlignment="Center" HorizontalAlignment="Stretch"
+                          ToolTip="{Binding NoteTooltip}"
+                          Visibility="{Binding IsNoteDisplayVisible, Converter={StaticResource BoolToVis}}"
+                          MouseLeftButtonDown="NoteDisplay_OnMouseLeftButtonDown">
+                    <Border.Style>
+                      <Style TargetType="Border">
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="BorderBrush" Value="Transparent" />
+                        <Setter Property="BorderThickness" Value="1" />
+                        <Style.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="Background" Value="#F2F4F7" />
+                            <Setter Property="BorderBrush" Value="#D0D5DD" />
+                          </Trigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Border.Style>
+                    <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding NoteText}" FontSize="12" Foreground="#475467"
+                                 TextTrimming="CharacterEllipsis" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                 Visibility="{Binding HasNote, Converter={StaticResource BoolToVis}}" />
+                      <TextBlock Text="双击添加备注" FontSize="11" Foreground="#98A2B3"
+                                 TextTrimming="CharacterEllipsis" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock.Style>
+                          <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed" />
+                            <Style.Triggers>
+                              <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                  <Condition Binding="{Binding HasNote}" Value="False" />
+                                  <Condition Binding="{Binding IsMouseOver, ElementName=CardRoot}" Value="True" />
+                                </MultiDataTrigger.Conditions>
+                                <Setter Property="Visibility" Value="Visible" />
+                              </MultiDataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </TextBlock.Style>
+                      </TextBlock>
+                    </Grid>
+                  </Border>
+
+                  <TextBox x:Name="NoteEditBox"
+                           Text="{Binding NoteDraft, UpdateSourceTrigger=PropertyChanged}"
+                           MaxLength="60" FontSize="12" Foreground="{StaticResource UiTextBrush}"
+                           TextAlignment="Center" VerticalContentAlignment="Center"
+                           Padding="5,1" MinHeight="22" Background="White"
+                           BorderBrush="#60A5FA" BorderThickness="1"
+                           HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                           Visibility="{Binding IsEditingNote, Converter={StaticResource BoolToVis}}"
+                           LostKeyboardFocus="NoteEditBox_OnLostKeyboardFocus"
+                           PreviewKeyDown="NoteEditBox_OnPreviewKeyDown" />
+                </Grid>
               </Grid>
-              <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+              <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
                 <Border Padding="8,3" Background="#2563EB" CornerRadius="4" VerticalAlignment="Center" Margin="0,0,6,0"
                         Visibility="{Binding IsCurrent, Converter={StaticResource BoolToVis}}">
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -71,6 +148,47 @@
                 </Border>
                 <Border Padding="8,3" Background="{Binding StatusBgBrush}" CornerRadius="4" VerticalAlignment="Center">
                   <TextBlock Text="{Binding StatusBadge}" Foreground="{Binding StatusFgBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </Border>
+                <Border Width="22" Height="22" Margin="6,0,0,0" CornerRadius="4" Cursor="SizeAll" VerticalAlignment="Center"
+                        ToolTip="长按拖拽调整账号顺序"
+                        Visibility="{Binding CanDragReorder, Converter={StaticResource BoolToVis}}"
+                        MouseLeftButtonDown="DragGrip_OnMouseLeftButtonDown">
+                  <Border.Style>
+                    <Style TargetType="Border">
+                      <Setter Property="Background" Value="Transparent" />
+                      <Setter Property="BorderBrush" Value="Transparent" />
+                      <Setter Property="BorderThickness" Value="1" />
+                      <Setter Property="TextElement.Foreground" Value="#98A2B3" />
+                      <Style.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                          <Setter Property="Background" Value="#F2F4F7" />
+                          <Setter Property="BorderBrush" Value="#D0D5DD" />
+                          <Setter Property="TextElement.Foreground" Value="#475467" />
+                        </Trigger>
+                        <DataTrigger Binding="{Binding IsDragSource}" Value="True">
+                          <Setter Property="Background" Value="#F2F4F7" />
+                          <Setter Property="BorderBrush" Value="#D0D5DD" />
+                          <Setter Property="TextElement.Foreground" Value="#475467" />
+                        </DataTrigger>
+                      </Style.Triggers>
+                    </Style>
+                  </Border.Style>
+                  <UniformGrid Columns="2" Rows="3" Width="10" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center"
+                               UseLayoutRounding="False" SnapsToDevicePixels="False">
+                    <UniformGrid.Resources>
+                      <Style TargetType="Ellipse">
+                        <Setter Property="Width" Value="2.5" />
+                        <Setter Property="Height" Value="2.5" />
+                        <Setter Property="Fill" Value="{Binding Path=(TextElement.Foreground), RelativeSource={RelativeSource AncestorType=Border}}" />
+                      </Style>
+                    </UniformGrid.Resources>
+                    <Ellipse />
+                    <Ellipse />
+                    <Ellipse />
+                    <Ellipse />
+                    <Ellipse />
+                    <Ellipse />
+                  </UniformGrid>
                 </Border>
               </StackPanel>
             </Grid>
@@ -148,10 +266,11 @@
                     Visibility="{Binding ShowPrimaryAction, Converter={StaticResource BoolToVis}}"
                     IsEnabled="{Binding CanPrimaryAction}" Tag="{Binding Email}" Click="PrimaryCardAction_OnClick" />
             <Button Style="{StaticResource CommonButton}" Content="···" Padding="9,5" MinHeight="30" Margin="0"
-                    IsEnabled="{Binding NotBusy}" Tag="{Binding Email}" Click="MoreCardMenu_OnClick" />
+                    IsEnabled="{Binding CanOpenMoreMenu}" Tag="{Binding Email}" Click="MoreCardMenu_OnClick" />
           </StackPanel>
         </Grid>
       </Border>
+      </Grid>
     </DataTemplate>
   </UserControl.Resources>
 
@@ -247,6 +366,28 @@
           <Button Style="{StaticResource PrimaryButton}" Margin="0,16,0,0" Content="＋ 登录新账号" HorizontalAlignment="Center" Click="AddLogin_OnClick" />
         </StackPanel>
       </Border>
+
+      <!-- Floating ghost that follows the cursor while a card is being reordered -->
+      <Canvas x:Name="DragGhostCanvas" IsHitTestVisible="False" Panel.ZIndex="10">
+        <Border x:Name="DragGhostOverlay" Padding="14,7" MaxWidth="300" Background="White" BorderBrush="#2563EB"
+                BorderThickness="1" CornerRadius="10" Visibility="Collapsed" Opacity="0.96" RenderTransformOrigin="0.5,0.5">
+          <Border.RenderTransform>
+            <ScaleTransform x:Name="DragGhostScale" ScaleX="1.02" ScaleY="1.02" />
+          </Border.RenderTransform>
+          <Border.Effect>
+            <DropShadowEffect BlurRadius="16" ShadowDepth="5" Direction="270" Opacity="0.22" Color="#101828" />
+          </Border.Effect>
+          <StackPanel>
+            <DockPanel>
+              <Border x:Name="DragGhostPlanBadge" DockPanel.Dock="Right" Padding="7,2" Margin="8,0,0,0" CornerRadius="4" VerticalAlignment="Center">
+                <TextBlock x:Name="DragGhostPlanText" FontSize="11" FontWeight="SemiBold" />
+              </Border>
+              <TextBlock x:Name="DragGhostTitle" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            </DockPanel>
+            <TextBlock x:Name="DragGhostNote" Margin="0,3,0,0" FontSize="11" Foreground="{StaticResource UiMutedBrush}" TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+        </Border>
+      </Canvas>
     </Grid>
   </DockPanel>
 </UserControl>

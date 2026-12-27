@@ -1,8 +1,11 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using AgyTools.Core.Models;
 using AgyTools.Core.Services;
@@ -11,10 +14,14 @@ using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 using WpfButton = System.Windows.Controls.Button;
 using WpfContextMenu = System.Windows.Controls.ContextMenu;
+using WpfKeyEventArgs = System.Windows.Input.KeyEventArgs;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
+using WpfMouseEventArgs = System.Windows.Input.MouseEventArgs;
+using WpfPoint = System.Windows.Point;
 using WpfOpenFileDialog = Microsoft.Win32.OpenFileDialog;
 using WpfSaveFileDialog = Microsoft.Win32.SaveFileDialog;
 using WpfSeparator = System.Windows.Controls.Separator;
+using WpfTextBox = System.Windows.Controls.TextBox;
 
 namespace AgyTools.Desktop.Pages;
 
@@ -37,6 +44,63 @@ public sealed class AccountCardVm : INotifyPropertyChanged
     public string TitleText { get; init; } = "";
     public string SubtitleText { get; init; } = "";
     public bool HasSubtitle => !string.IsNullOrEmpty(SubtitleText);
+
+    private string _noteText = "";
+    public string NoteText
+    {
+        get => _noteText;
+        set
+        {
+            if (_noteText == value) return;
+            _noteText = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(NoteText)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasNote)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(NoteTooltip)));
+        }
+    }
+    public bool HasNote => !string.IsNullOrEmpty(_noteText);
+    public string NoteTooltip => HasNote ? $"{_noteText}\n双击修改备注" : "双击添加备注";
+
+    private string _noteDraft = "";
+    public string NoteDraft
+    {
+        get => _noteDraft;
+        set
+        {
+            if (_noteDraft == value) return;
+            _noteDraft = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(NoteDraft)));
+        }
+    }
+
+    private bool _isEditingNote;
+    public bool IsEditingNote
+    {
+        get => _isEditingNote;
+        set
+        {
+            if (_isEditingNote == value) return;
+            _isEditingNote = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsEditingNote)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsNoteDisplayVisible)));
+        }
+    }
+    public bool IsNoteDisplayVisible => !_isEditingNote;
+
+    public bool CanDragReorder { get; init; }
+
+    private bool _isDragSource;
+    public bool IsDragSource
+    {
+        get => _isDragSource;
+        set
+        {
+            if (_isDragSource == value) return;
+            _isDragSource = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsDragSource)));
+        }
+    }
+
     public string PlanBadgeText { get; init; } = "";
     public string PlanTooltip { get; init; } = "";
     public bool HasPlanBadge => !string.IsNullOrEmpty(PlanBadgeText);
@@ -84,7 +148,7 @@ public sealed class AccountCardVm : INotifyPropertyChanged
     public string PrimaryActionLabel { get; init; } = "";
     public bool ShowPrimaryAction { get; init; }
     public bool CanPrimaryAction { get; init; }
-    public bool NotBusy { get; init; }
+    public bool CanOpenMoreMenu { get; init; }
 
     public void RefreshTimeDisplay(TimeSpan cacheLifetime, bool autoRefreshEnabled)
     {
@@ -127,11 +191,29 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private DateTimeOffset? _waitUntilUtc;
     private CancellationTokenSource? _opCts;
     private readonly DispatcherTimer _autoTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private List<AccountCardVm> _currentCards = [];
+    private readonly ObservableCollection<AccountCardVm> _currentCards = [];
     private int _consecutiveFailures;
     private DateTimeOffset _nextAutoDue = DateTimeOffset.MaxValue;
     private bool _quotaValueRecalcRunning;
     private bool _quotaValueRecalcPending;
+    private string? _editingNoteEmail;
+    private WpfTextBox? _activeNoteBox;
+    private bool _pendingRenderAfterNoteEdit;
+
+    private const double DragStartDistance = 5;
+    private const double DragScrollEdge = 36;
+    private const double DragScrollStep = 14;
+    private readonly DispatcherTimer _dragHoldTimer = new() { Interval = TimeSpan.FromMilliseconds(140) };
+    private readonly DispatcherTimer _dragScrollTimer = new() { Interval = TimeSpan.FromMilliseconds(30) };
+    private string? _dragSourceEmail; // set from grip press until release/cancel
+    private bool _isDraggingCard; // set once the hold or move threshold is passed
+    private WpfPoint _dragStartPoint;
+    private static readonly TimeSpan SlideDuration = TimeSpan.FromMilliseconds(180);
+    private List<AccountCardVm>? _dragInitialOrder; // card order when the drag activated
+    private readonly DispatcherTimer _slideRenderTimer = new() { Interval = SlideDuration };
+    private Window? _dragKeyWindow;
+    private bool _pendingRenderAfterDrag;
+    private string? _renderedCurrentEmail;
 
     public bool IsBusy => _busy;
     private bool CanStartUserAction => (!_busy || _refreshActive) && !_preempting && !_confirmingSwitch;
@@ -162,6 +244,24 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             _alerts.SeedSnapshot(acc.Email, acc.Snapshot);
 
         _autoTimer.Tick += async (_, _) => await OnAutoTickAsync();
+        PreviewMouseDown += AccountsPage_OnPreviewMouseDown;
+        Unloaded += (_, _) => CommitActiveNoteEdit();
+        _dragHoldTimer.Tick += (_, _) => ActivateCardDrag();
+        _dragScrollTimer.Tick += (_, _) => AutoScrollDuringDrag();
+        PreviewMouseMove += AccountsPage_OnDragMouseMove;
+        PreviewMouseLeftButtonUp += AccountsPage_OnDragMouseUp;
+        LostMouseCapture += AccountsPage_OnDragLostMouseCapture;
+        Unloaded += (_, _) =>
+        {
+            _slideRenderTimer.Stop();
+            EndCardDrag(animate: false);
+        };
+        _slideRenderTimer.Tick += (_, _) =>
+        {
+            _slideRenderTimer.Stop();
+            RenderView();
+        };
+        CardsList.ItemsSource = _currentCards;
         RenderView();
     }
 
@@ -257,14 +357,18 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     private bool IsSnapshotFresh(QuotaSnapshot? snap, DateTimeOffset now, TimeSpan lifetime) =>
         QuotaCachePolicy.IsSnapshotFresh(snap, now, lifetime);
 
-    private bool IsDefaultCacheFresh(StoreDocument doc, DateTimeOffset now, TimeSpan lifetime)
+    private bool IsDefaultCacheFresh(StoreDocument doc, DateTimeOffset now, TimeSpan lifetime, bool skipStarterAutoRefresh = false)
     {
         var last = doc.LastDefaultObservation;
         if (last is null || string.IsNullOrWhiteSpace(last.CapturedAt)) return false;
         if (!DateTimeOffset.TryParse(last.CapturedAt, out var captured)) return false;
-        if ((now - captured) >= lifetime) return false;
         var acc = doc.Accounts.FirstOrDefault(a => a.Email.Equals(last.Email, StringComparison.OrdinalIgnoreCase));
-        return acc is not null && doc.Profiles.ContainsKey(last.Email) && IsSnapshotFresh(acc.Snapshot, now, lifetime);
+        if (acc is null || !doc.Profiles.ContainsKey(last.Email)) return false;
+        if (QuotaCachePolicy.ShouldSkipAutoRefreshForTier(acc.Snapshot?.PlanTier, skipStarterAutoRefresh) &&
+            acc.Snapshot is not null && acc.Snapshot.Quota.Count > 0)
+            return true;
+        if ((now - captured) >= lifetime) return false;
+        return IsSnapshotFresh(acc.Snapshot, now, lifetime);
     }
 
     private bool HasAnyExpiredCache()
@@ -272,11 +376,13 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         var doc = _store.ReadSnapshot();
         var now = DateTimeOffset.UtcNow;
         var lifetime = CacheLifetime();
+        var skipStarter = doc.Preferences.SkipStarterAutoRefresh;
         if (doc.Accounts.Count == 0) return true;
-        if (!IsDefaultCacheFresh(doc, now, lifetime)) return true;
+        if (!IsDefaultCacheFresh(doc, now, lifetime, skipStarterAutoRefresh: skipStarter)) return true;
         foreach (var acc in doc.Accounts)
         {
             if (!doc.Profiles.ContainsKey(acc.Email)) continue;
+            if (QuotaCachePolicy.ShouldSkipAutoRefreshForTier(acc.Snapshot?.PlanTier, skipStarter)) continue;
             if (_cardErrors.TryGetValue(acc.Email, out var code) && code is "usage_verification_required" or "usage_ineligible")
                 continue;
             if (!IsSnapshotFresh(acc.Snapshot, now, lifetime)) return true;
@@ -289,6 +395,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         var doc = _store.ReadSnapshot();
         var lifetime = CacheLifetime();
         var now = DateTimeOffset.UtcNow;
+        var skipStarter = doc.Preferences.SkipStarterAutoRefresh;
         var earliestDue = now + lifetime;
         var anyTracked = false;
         foreach (var acc in doc.Accounts)
@@ -296,6 +403,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             var canAuto = doc.Profiles.ContainsKey(acc.Email) ||
                           (doc.LastDefaultObservation?.Email.Equals(acc.Email, StringComparison.OrdinalIgnoreCase) == true);
             if (!canAuto) continue;
+            if (QuotaCachePolicy.ShouldSkipAutoRefreshForTier(acc.Snapshot?.PlanTier, skipStarter)) continue;
             if (_cardErrors.TryGetValue(acc.Email, out var code) && code is "usage_verification_required" or "usage_ineligible")
                 continue;
             var due = QuotaCachePolicy.GetSnapshotDueUtc(acc.Snapshot, lifetime);
@@ -390,6 +498,17 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     public void RenderView()
     {
+        if (_editingNoteEmail is not null)
+        {
+            _pendingRenderAfterNoteEdit = true;
+            return;
+        }
+        // Rebuilding the cards mid-drag would replace the source and target view models.
+        if (_dragSourceEmail is not null)
+        {
+            _pendingRenderAfterDrag = true;
+            return;
+        }
         var doc = _store.ReadSnapshot();
         var prefs = doc.Preferences;
         var accounts = _store.ListAccounts();
@@ -400,6 +519,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         var confirmedEmail = _defaultObservation?.Email;
         var lastDefault = doc.LastDefaultObservation;
         var currentEmail = confirmedEmail ?? lastDefault?.Email;
+        _renderedCurrentEmail = currentEmail;
 
         if (!string.IsNullOrEmpty(confirmedEmail))
         {
@@ -481,7 +601,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         {
             accounts = accounts.Where(a =>
                 a.Email.Contains(term, StringComparison.OrdinalIgnoreCase) ||
-                a.Alias.Contains(term, StringComparison.OrdinalIgnoreCase)).ToList();
+                a.Alias.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                a.Note.Contains(term, StringComparison.OrdinalIgnoreCase)).ToList();
         }
         if (prefs.OrderMode == "current_first" && !string.IsNullOrEmpty(currentEmail))
         {
@@ -574,15 +695,19 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             var showPrimary = !isCurrent;
             var primaryLabel = hasProf ? "切换到此账号" : "重新登录";
             var canPrimary = CanStartUserAction && (recovery is null || !hasProf);
-            var canRefreshCard = !_busy && (hasProf || isCurrent);
+            var canRefreshCard = CanStartUserAction && !isRefreshing && (hasProf || isCurrent);
 
             var cacheLifetime = TimeSpan.FromMinutes(Math.Clamp(prefs.AutoRefreshMinutes, 2, 60));
-            var canAutoCard = (hasProf || isCurrent) && errCode is not ("usage_verification_required" or "usage_ineligible");
+            var skipAutoTier = QuotaCachePolicy.ShouldSkipAutoRefreshForTier(acc.Snapshot?.PlanTier, prefs.SkipStarterAutoRefresh);
+            var canAutoCard = (hasProf || isCurrent) && !skipAutoTier && errCode is not ("usage_verification_required" or "usage_ineligible");
+            var note = AgyTools.Core.Services.Validation.SanitizeNote(acc.Note);
             var cardVm = new AccountCardVm
             {
                 Email = acc.Email,
                 TitleText = acc.Email,
                 SubtitleText = subtitle,
+                NoteText = note,
+                NoteDraft = note,
                 PlanBadgeText = planBadge?.Label ?? "",
                 PlanTooltip = plan ?? "",
                 PlanBadgeBg = planBadge?.Bg ?? UiFormatting.BrushMuted,
@@ -616,14 +741,15 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 PrimaryActionLabel = primaryLabel,
                 ShowPrimaryAction = showPrimary,
                 CanPrimaryAction = canPrimary,
-                NotBusy = !_busy,
+                CanOpenMoreMenu = CanStartUserAction,
+                CanDragReorder = accounts.Count > 1,
             };
             cardVm.RefreshTimeDisplay(cacheLifetime, prefs.AutoRefreshEnabled);
             vms.Add(cardVm);
         }
 
-        _currentCards = vms;
-        CardsList.ItemsSource = vms;
+        _currentCards.Clear();
+        foreach (var vm in vms) _currentCards.Add(vm);
         EmptyStateCard.Visibility = vms.Count == 0 && string.IsNullOrEmpty(term) ? Visibility.Visible : Visibility.Collapsed;
         CardsScroll.Visibility = EmptyStateCard.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -651,7 +777,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         var now = DateTimeOffset.UtcNow;
         var lifetime = CacheLifetime();
         var docBefore = _store.ReadSnapshot();
-        var needDefault = force || !IsDefaultCacheFresh(docBefore, now, lifetime);
+        var needDefault = force || !IsDefaultCacheFresh(docBefore, now, lifetime, skipStarterAutoRefresh: automatic && docBefore.Preferences.SkipStarterAutoRefresh);
 
         _setHostStatus(needDefault ? "正在核对当前默认账号…" : "正在后台更新过期额度…");
         RenderView();
@@ -665,7 +791,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             if (needDefault)
             {
                 WindowsCredentialData? slotBefore = null;
-                try { slotBefore = new WindowsCredentialSlot().Get(); } catch { }
+                try { slotBefore = _profiles.Slot.Get(); } catch { }
 
                 try
                 {
@@ -704,7 +830,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                     {
                         try
                         {
-                            var slotAfter = new WindowsCredentialSlot().Get();
+                            var slotAfter = _profiles.Slot.Get();
                             var sameCred = slotAfter is not null && slotAfter.Equals(slotBefore);
                             var sameRefreshToken = false;
                             if (!sameCred && slotAfter is not null)
@@ -756,6 +882,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
                 var targets = _store.ListAccounts()
                     .Where(a => !a.Email.Equals(skipDefault, StringComparison.OrdinalIgnoreCase))
                     .Where(a => force || !IsSnapshotFresh(a.Snapshot, nowAfter, lifetime))
+                    .Where(a => !automatic || !QuotaCachePolicy.ShouldSkipAutoRefreshForTier(a.Snapshot?.PlanTier, prefs.SkipStarterAutoRefresh))
                     .Where(a => !automatic || !(_cardErrors.TryGetValue(a.Email, out var c) && c is "usage_verification_required" or "usage_ineligible"))
                     .Select(a => a.Email)
                     .ToList();
@@ -1063,7 +1190,8 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     private async void RefreshCard_OnClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not WpfButton { Tag: string email } || _busy) return;
+        if (sender is not WpfButton { Tag: string email } || !CanStartUserAction) return;
+        if (!await PreemptActiveRefreshAsync($"正在停止后台刷新，准备刷新 {email}…")) return;
         var hasProf = _profiles.ListProfilesWithPreviousFlag().ContainsKey(email);
         if (hasProf) await RefreshSingleProfileAsync(email);
         else await RefreshRoundAsync(force: true, automatic: false);
@@ -1147,14 +1275,54 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         {
             var cliPath = _store.ReadSnapshot().Preferences.SelectedCliPath;
             // Explicit manual switch executes immediately (matching CLI profile-switch) without waiting on the 15s background polling throttle.
-            var obs = await _profiles.SwitchAsync(targetEmail, source, cliPath);
+            QueryObservation obs;
+            var alreadyActive = false;
+            try
+            {
+                obs = await _profiles.SwitchAsync(targetEmail, source, cliPath);
+            }
+            catch (DomainException ex) when (ex.Code is "backup_wrong_account" or "switch_source")
+            {
+                // System login changed outside AgyTools since the last cached observation.
+                // Verify and preserve the actual live login first, then complete the switch safely.
+                _setHostStatus("检测到系统当前登录已变化，正在核对并备份现用账号…");
+                var liveSlot = _profiles.Slot.Get();
+                string? liveSource = null;
+                if (liveSlot is not null)
+                {
+                    var (liveObs, livePayload) = await _profiles.CaptureCurrentAsync(expectedEmail: null, selectedCli: cliPath, verifyIdentityOnly: true);
+                    _profiles.SaveProfile(livePayload, verifySourceSlot: true, observation: liveObs);
+                    _store.RecordDefaultObservation(liveObs);
+                    _defaultObservation = liveObs;
+                    liveSource = liveObs.Email;
+                    if (liveObs.Email.Equals(targetEmail, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _store.Mutate(doc => doc.Preferences.IntendedEmail = liveObs.Email);
+                        obs = liveObs;
+                        alreadyActive = true;
+                    }
+                    else
+                    {
+                        _setHostStatus($"已同步现用账号 {liveSource}，正在切换到 {targetEmail}…");
+                        obs = await _profiles.SwitchAsync(targetEmail, liveSource, cliPath);
+                    }
+                }
+                else
+                {
+                    _setHostStatus($"正在写入 {targetEmail} 登录凭据…");
+                    obs = await _profiles.SwitchAsync(targetEmail, expectedSourceEmail: null, cliPath);
+                }
+            }
+
             _defaultObservation = obs;
             _backgroundError = obs.QuotaReady ? null : obs.QuotaError;
             if (obs.QuotaReady) CheckQuotaAlerts(obs.Email, obs.Snapshot);
 
             if (restartAntigravityDesktop)
             {
-                _setHostStatus($"已切换到 {targetEmail}，正在强制重启 Antigravity Desktop…");
+                _setHostStatus(alreadyActive
+                    ? $"系统当前已是 {targetEmail}，正在强制重启 Antigravity Desktop…"
+                    : $"已切换到 {targetEmail}，正在强制重启 Antigravity Desktop…");
                 try
                 {
                     var restart = await _processRuntime.ForceRestartAntigravityDesktopAsync(processSnapshot);
@@ -1182,7 +1350,9 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             }
             else
             {
-                _setHostStatus($"已切换到 {targetEmail}。" + (obs.QuotaReady ? "额度已更新。" : ""));
+                _setHostStatus(alreadyActive
+                    ? $"当前系统默认账号已是 {targetEmail}，已同步并保存登录档案。"
+                    : $"已切换到 {targetEmail}。" + (obs.QuotaReady ? "额度已更新。" : ""));
             }
             WarnEligibilityIfNeeded(obs.Email, obs.QuotaError);
         }
@@ -1218,7 +1388,7 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
 
     private void MoreCardMenu_OnClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not WpfButton { Tag: string email } btn || _busy) return;
+        if (sender is not WpfButton { Tag: string email } btn || !CanStartUserAction) return;
         var hasProf = _profiles.ListProfilesWithPreviousFlag().TryGetValue(email, out var hasPrev);
         var menu = new WpfContextMenu();
         void Add(string text, Action action)
@@ -1228,18 +1398,44 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
             menu.Items.Add(mi);
         }
 
-        if (hasProf) Add("刷新此账号", () => _ = RefreshSingleProfileAsync(email));
-        Add("重新登录…", () => OpenLoginDialog(expectedEmail: email));
+        if (hasProf) Add("刷新此账号", () => _ = PreemptAndRefreshSingleAsync(email));
+        Add("重新登录…", () => _ = PreemptAndOpenLoginAsync(email));
         if (hasProf)
         {
             Add("导出此账号 (JSON)…", () => ExportSingleProfile(email, previous: false));
             if (hasPrev) Add("导出上一版登录…", () => ExportSingleProfile(email, previous: true));
         }
         menu.Items.Add(new WpfSeparator());
-        Add("移除账号…", () => RemoveAccount(email));
+        Add("移除账号…", () => _ = PreemptAndRemoveAccountAsync(email));
 
         menu.PlacementTarget = btn;
         menu.IsOpen = true;
+    }
+
+    private async Task PreemptAndRefreshSingleAsync(string email)
+    {
+        if (!CanStartUserAction) return;
+        if (!await PreemptActiveRefreshAsync($"正在停止后台刷新，准备刷新 {email}…")) return;
+        await RefreshSingleProfileAsync(email);
+    }
+
+    private async Task PreemptAndOpenLoginAsync(string email)
+    {
+        if (!CanStartUserAction) return;
+        if (!await PreemptActiveRefreshAsync($"正在停止后台刷新，准备重新登录 {email}…")) return;
+        OpenLoginDialog(expectedEmail: email);
+    }
+
+    private async Task PreemptAndRemoveAccountAsync(string email)
+    {
+        if (!CanStartUserAction) return;
+        if (StyledDialogWindow.Show(
+                _ownerWindow(),
+                $"从工具箱移除 {email}？（同时删除本地登录档案与额度缓存，不会退出系统当前 AGY 登录）",
+                "移除账号", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+        if (!await PreemptActiveRefreshAsync($"正在停止后台刷新，准备移除 {email}…")) return;
+        RemoveAccount(email, skipConfirm: true);
     }
 
     private void ExportSingleProfile(string email, bool previous)
@@ -1263,9 +1459,9 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
         }
     }
 
-    private void RemoveAccount(string email)
+    private void RemoveAccount(string email, bool skipConfirm = false)
     {
-        if (StyledDialogWindow.Show(
+        if (!skipConfirm && StyledDialogWindow.Show(
                 _ownerWindow(),
                 $"从工具箱移除 {email}？（同时删除本地登录档案与额度缓存，不会退出系统当前 AGY 登录）",
                 "移除账号", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
@@ -1446,4 +1642,423 @@ public partial class AccountsPage : System.Windows.Controls.UserControl
     }
 
     private void FilterBox_OnTextChanged(object sender, TextChangedEventArgs e) => RenderView();
+
+    private void NoteDisplay_OnMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount != 2) return;
+        if (sender is not FrameworkElement fe || fe.DataContext is not AccountCardVm card) return;
+        if (_editingNoteEmail is not null && !_editingNoteEmail.Equals(card.Email, StringComparison.OrdinalIgnoreCase))
+            CommitActiveNoteEdit();
+
+        if (VisualTreeHelper.GetParent(fe) is not Grid container) return;
+        var editBox = container.Children.OfType<WpfTextBox>().FirstOrDefault(tb => tb.Name == "NoteEditBox");
+        if (editBox is null) return;
+
+        card.NoteDraft = card.NoteText;
+        _editingNoteEmail = card.Email;
+        _activeNoteBox = editBox;
+        card.IsEditingNote = true;
+        e.Handled = true;
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (!card.IsEditingNote || !ReferenceEquals(_activeNoteBox, editBox)) return;
+            editBox.Focus();
+            editBox.SelectAll();
+        });
+    }
+
+    private void NoteEditBox_OnPreviewKeyDown(object sender, WpfKeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            CommitActiveNoteEdit();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CancelActiveNoteEdit();
+        }
+    }
+
+    private void NoteEditBox_OnLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (sender is WpfTextBox tb && ReferenceEquals(tb, _activeNoteBox))
+            CommitActiveNoteEdit();
+    }
+
+    private void AccountsPage_OnPreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_activeNoteBox is null) return;
+        if (e.OriginalSource is DependencyObject dep && IsDescendantOf(dep, _activeNoteBox))
+            return;
+        CommitActiveNoteEdit();
+    }
+
+    private void DragGrip_OnMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: AccountCardVm card }) return;
+        e.Handled = true;
+        EndCardDrag();
+
+        // Capture on the page, not the grip, so the capture does not depend on a templated element.
+        if (!CaptureMouse()) return;
+        _dragSourceEmail = card.Email;
+        _dragStartPoint = e.GetPosition(this);
+        _dragKeyWindow = Window.GetWindow(this);
+        if (_dragKeyWindow is not null)
+            _dragKeyWindow.PreviewKeyDown += DragWindow_OnPreviewKeyDown;
+        _dragHoldTimer.Start();
+    }
+
+    private void ActivateCardDrag()
+    {
+        _dragHoldTimer.Stop();
+        if (_dragSourceEmail is null || _isDraggingCard) return;
+
+        CommitActiveNoteEdit();
+        var source = _currentCards.FirstOrDefault(c => c.Email.Equals(_dragSourceEmail, StringComparison.OrdinalIgnoreCase));
+        if (source is null)
+        {
+            EndCardDrag();
+            return;
+        }
+
+        _isDraggingCard = true;
+        _dragInitialOrder = _currentCards.ToList();
+        source.IsDragSource = true;
+        DragGhostTitle.Text = source.Email;
+        DragGhostPlanText.Text = source.PlanBadgeText;
+        DragGhostPlanText.Foreground = source.PlanBadgeFg;
+        DragGhostPlanBadge.Background = source.PlanBadgeBg;
+        DragGhostPlanBadge.Visibility = source.HasPlanBadge ? Visibility.Visible : Visibility.Collapsed;
+        DragGhostNote.Text = source.NoteText;
+        DragGhostNote.Visibility = source.HasNote ? Visibility.Visible : Visibility.Collapsed;
+        DragGhostOverlay.Visibility = Visibility.Visible;
+        DragGhostOverlay.UpdateLayout();
+        LiftDragGhost();
+        Cursor = System.Windows.Input.Cursors.SizeAll;
+        _dragScrollTimer.Start();
+        UpdateCardDrag();
+    }
+
+    private void LiftDragGhost()
+    {
+        var grow = EaseOut(0.95, 1.02, TimeSpan.FromMilliseconds(120));
+        DragGhostScale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+        DragGhostScale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+        DragGhostOverlay.BeginAnimation(OpacityProperty, EaseOut(0, 0.96, TimeSpan.FromMilliseconds(120)));
+    }
+
+    // FillBehavior.Stop hands the property back to its local value, so nothing stays locked by the clock.
+    private static DoubleAnimation EaseOut(double from, double to, TimeSpan duration) => new(from, to, duration)
+    {
+        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        FillBehavior = FillBehavior.Stop,
+    };
+
+    private void AccountsPage_OnDragMouseMove(object sender, WpfMouseEventArgs e)
+    {
+        if (_dragSourceEmail is null) return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndCardDrag();
+            return;
+        }
+
+        if (_isDraggingCard)
+            UpdateCardDrag();
+        else if ((e.GetPosition(this) - _dragStartPoint).Length >= DragStartDistance)
+            ActivateCardDrag();
+    }
+
+    private void UpdateCardDrag()
+    {
+        var pointer = Mouse.GetPosition(DragGhostCanvas);
+        var maxLeft = Math.Max(0, DragGhostCanvas.ActualWidth - DragGhostOverlay.ActualWidth);
+        var maxTop = Math.Max(0, DragGhostCanvas.ActualHeight - DragGhostOverlay.ActualHeight);
+        Canvas.SetLeft(DragGhostOverlay, Math.Clamp(pointer.X + 14, 0, maxLeft));
+        Canvas.SetTop(DragGhostOverlay, Math.Clamp(pointer.Y + 12, 0, maxTop));
+
+        var source = _currentCards.FirstOrDefault(c => c.IsDragSource);
+        if (source is null) return;
+        var sourceIndex = _currentCards.IndexOf(source);
+        var targetIndex = HitTestSlot(Mouse.GetPosition(CardsScroll));
+        if (targetIndex < 0 || targetIndex == sourceIndex) return;
+
+        // The placeholder snaps to the landing slot; only its neighbours slide.
+        ReorderWithSlide(() => _currentCards.Move(sourceIndex, targetIndex), snapCard: source);
+    }
+
+    private int HitTestSlot(WpfPoint point)
+    {
+        // Cards scrolled out of the viewport must not be valid targets.
+        if (!new Rect(0, 0, CardsScroll.ActualWidth, CardsScroll.ActualHeight).Contains(point)) return -1;
+
+        for (var i = 0; i < _currentCards.Count; i++)
+        {
+            if (GetCardSlot(_currentCards[i], CardsScroll) is { } slot && slot.Contains(point)) return i;
+        }
+        return -1;
+    }
+
+    // The layout slot ignores RenderTransform: a sliding card must not drag its hit area along,
+    // or the order would ping-pong under a still pointer.
+    private Rect? GetCardSlot(AccountCardVm card, Visual relativeTo)
+    {
+        if (CardsList.ItemContainerGenerator.ContainerFromItem(card) is not FrameworkElement { IsVisible: true } container ||
+            VisualTreeHelper.GetParent(container) is not Visual panel ||
+            !relativeTo.IsAncestorOf(panel))
+            return null;
+        return panel.TransformToAncestor(relativeTo)
+            .TransformBounds(System.Windows.Controls.Primitives.LayoutInformation.GetLayoutSlot(container));
+    }
+
+    /// <summary>FLIP: record where cards are, reorder, then slide each one from its old spot to its new slot.</summary>
+    private void ReorderWithSlide(Action reorder, AccountCardVm? snapCard = null)
+    {
+        // Keyed by item, not container: Move may recycle containers.
+        var oldPositions = new Dictionary<AccountCardVm, WpfPoint>();
+        foreach (var card in _currentCards)
+        {
+            if (GetCardSlot(card, CardsList) is not { } slot) continue;
+            var position = slot.TopLeft;
+            // Include any in-flight slide so an interrupted card continues from where it is.
+            if (CardsList.ItemContainerGenerator.ContainerFromItem(card) is UIElement { RenderTransform: TranslateTransform slide })
+                position.Offset(slide.X, slide.Y);
+            oldPositions[card] = position;
+        }
+
+        reorder();
+        CardsList.UpdateLayout();
+
+        foreach (var card in _currentCards)
+        {
+            if (CardsList.ItemContainerGenerator.ContainerFromItem(card) is not UIElement container) continue;
+            container.ClearValue(RenderTransformProperty);
+            if (ReferenceEquals(card, snapCard) || !oldPositions.TryGetValue(card, out var from) ||
+                GetCardSlot(card, CardsList) is not { } slot)
+                continue;
+
+            var dx = from.X - slot.X;
+            var dy = from.Y - slot.Y;
+            if (Math.Abs(dx) <= 0.5 && Math.Abs(dy) <= 0.5) continue;
+
+            var transform = new TranslateTransform();
+            container.RenderTransform = transform;
+            transform.BeginAnimation(TranslateTransform.XProperty, EaseOut(dx, 0, SlideDuration));
+            transform.BeginAnimation(TranslateTransform.YProperty, EaseOut(dy, 0, SlideDuration));
+        }
+    }
+
+    private void AutoScrollDuringDrag()
+    {
+        if (!_isDraggingCard || CardsScroll.ScrollableHeight <= 0) return;
+        var y = Mouse.GetPosition(CardsScroll).Y;
+        var bottomEdge = CardsScroll.ActualHeight - DragScrollEdge;
+        double depth = 0;
+        if (y < DragScrollEdge) depth = y - DragScrollEdge;
+        else if (y > bottomEdge) depth = y - bottomEdge;
+        if (depth == 0) return;
+
+        var offset = CardsScroll.VerticalOffset;
+        CardsScroll.ScrollToVerticalOffset(offset + Math.Clamp(depth / DragScrollEdge, -1, 1) * DragScrollStep);
+        CardsScroll.UpdateLayout();
+        if (CardsScroll.VerticalOffset != offset) UpdateCardDrag();
+    }
+
+    private void AccountsPage_OnDragMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_dragSourceEmail is null) return;
+        e.Handled = true;
+
+        if (_isDraggingCard) UpdateCardDrag();
+        EndCardDrag(commit: true);
+    }
+
+    private void AccountsPage_OnDragLostMouseCapture(object sender, WpfMouseEventArgs e)
+    {
+        // LostMouseCapture bubbles; only the page's own capture matters here.
+        if (ReferenceEquals(e.OriginalSource, this) && !IsMouseCaptured)
+            EndCardDrag();
+    }
+
+    private void DragWindow_OnPreviewKeyDown(object sender, WpfKeyEventArgs e)
+    {
+        if (e.Key != Key.Escape || _dragSourceEmail is null) return;
+        e.Handled = true;
+        EndCardDrag();
+    }
+
+    private void EndCardDrag(bool commit = false, bool animate = true)
+    {
+        if (_dragSourceEmail is null) return;
+        var dragged = _currentCards.FirstOrDefault(c => c.IsDragSource);
+        var initialOrder = _dragInitialOrder;
+        // Cleared first: releasing capture below re-enters through LostMouseCapture.
+        _dragSourceEmail = null;
+        _dragInitialOrder = null;
+        _isDraggingCard = false;
+        _dragHoldTimer.Stop();
+        _dragScrollTimer.Stop();
+        if (_dragKeyWindow is not null)
+        {
+            _dragKeyWindow.PreviewKeyDown -= DragWindow_OnPreviewKeyDown;
+            _dragKeyWindow = null;
+        }
+        foreach (var card in _currentCards)
+            card.IsDragSource = false;
+        DragGhostOverlay.Visibility = Visibility.Collapsed;
+        ClearValue(CursorProperty);
+        if (IsMouseCaptured) ReleaseMouseCapture();
+
+        if (dragged is not null && initialOrder is not null)
+        {
+            var moved = !_currentCards.SequenceEqual(initialOrder);
+            if (commit)
+            {
+                SettleDroppedCard(dragged);
+                if (moved) PersistCardOrder();
+            }
+            else if (moved)
+            {
+                if (animate) ReorderWithSlide(() => RestoreCardOrder(initialOrder));
+                else RestoreCardOrder(initialOrder);
+            }
+        }
+
+        if (_pendingRenderAfterDrag)
+        {
+            _pendingRenderAfterDrag = false;
+            // Rebuilding now would replace containers that are still animating.
+            if (animate && dragged is not null) _slideRenderTimer.Start();
+            else RenderView();
+        }
+    }
+
+    private void RestoreCardOrder(List<AccountCardVm> order)
+    {
+        for (var i = 0; i < order.Count; i++)
+        {
+            var from = _currentCards.IndexOf(order[i]);
+            if (from != i) _currentCards.Move(from, i);
+        }
+    }
+
+    private void SettleDroppedCard(AccountCardVm card)
+    {
+        if (CardsList.ItemContainerGenerator.ContainerFromItem(card) is not UIElement container) return;
+        container.ClearValue(RenderTransformProperty);
+        container.BeginAnimation(OpacityProperty, EaseOut(0.35, 1.0, TimeSpan.FromMilliseconds(130)));
+    }
+
+    // The cards already show the new order, so success needs no rebuild.
+    private void PersistCardOrder()
+    {
+        try
+        {
+            var currentFirst = _store.ReadSnapshot().Preferences.OrderMode == "current_first";
+            var accounts = _store.ListAccounts();
+            if (currentFirst && !string.IsNullOrEmpty(_renderedCurrentEmail))
+            {
+                accounts = accounts.OrderByDescending(a => a.Email.Equals(_renderedCurrentEmail, StringComparison.OrdinalIgnoreCase)).ToList();
+            }
+
+            var visualBaseOrder = accounts.Select(a => a.Email).ToList();
+            var finalOrder = StateStore.MergeVisibleOrder(visualBaseOrder, _currentCards.Select(c => c.Email).ToList());
+            _store.ReorderAccounts(finalOrder, switchToFixedOrder: true);
+            _setHostStatus(currentFirst ? "已调整账号顺序（已切换为固定顺序）" : "已调整账号顺序");
+        }
+        catch (DomainException ex)
+        {
+            _showToast("调整账号顺序失败", UiFormatting.ErrorText(ex.Code, ex.Message), true);
+            _pendingRenderAfterDrag = true; // put the cards back in the stored order
+        }
+    }
+
+    private static bool IsDescendantOf(DependencyObject? node, DependencyObject ancestor)
+    {
+        var current = node;
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor)) return true;
+            DependencyObject? parent = null;
+            if (current is Visual or System.Windows.Media.Media3D.Visual3D)
+                parent = VisualTreeHelper.GetParent(current);
+            parent ??= LogicalTreeHelper.GetParent(current);
+            current = parent;
+        }
+        return false;
+    }
+
+    private void CommitActiveNoteEdit()
+    {
+        if (_editingNoteEmail is null) return;
+        var email = _editingNoteEmail;
+        var box = _activeNoteBox;
+        _editingNoteEmail = null;
+        _activeNoteBox = null;
+
+        var card = (box?.DataContext as AccountCardVm)
+                   ?? _currentCards.FirstOrDefault(c => c.Email.Equals(email, StringComparison.OrdinalIgnoreCase));
+        var rawDraft = box?.Text ?? card?.NoteDraft ?? "";
+        var cleaned = AgyTools.Core.Services.Validation.SanitizeNote(rawDraft);
+        var previous = card?.NoteText ?? "";
+
+        if (card is not null)
+            card.IsEditingNote = false;
+
+        if (!string.Equals(cleaned, previous, StringComparison.Ordinal))
+        {
+            try
+            {
+                var saved = _store.SetAccountNote(email, cleaned);
+                if (card is not null)
+                {
+                    card.NoteText = saved;
+                    card.NoteDraft = saved;
+                }
+                _setHostStatus(string.IsNullOrEmpty(saved) ? $"已清空 {email} 的备注" : $"已保存 {email} 的备注：{saved}");
+            }
+            catch (DomainException ex)
+            {
+                if (card is not null) card.NoteDraft = previous;
+                _showToast("保存备注失败", UiFormatting.ErrorText(ex.Code, ex.Message), true);
+            }
+        }
+        else if (card is not null)
+        {
+            card.NoteDraft = previous;
+        }
+
+        if (_pendingRenderAfterNoteEdit)
+        {
+            _pendingRenderAfterNoteEdit = false;
+            RenderView();
+        }
+    }
+
+    private void CancelActiveNoteEdit()
+    {
+        if (_editingNoteEmail is null) return;
+        var email = _editingNoteEmail;
+        var box = _activeNoteBox;
+        _editingNoteEmail = null;
+        _activeNoteBox = null;
+
+        var card = (box?.DataContext as AccountCardVm)
+                   ?? _currentCards.FirstOrDefault(c => c.Email.Equals(email, StringComparison.OrdinalIgnoreCase));
+        if (card is not null)
+        {
+            card.NoteDraft = card.NoteText;
+            card.IsEditingNote = false;
+        }
+
+        if (_pendingRenderAfterNoteEdit)
+        {
+            _pendingRenderAfterNoteEdit = false;
+            RenderView();
+        }
+    }
 }

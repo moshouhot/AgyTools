@@ -16,8 +16,11 @@ public class DomainException : Exception
 
 public static class AppConstants
 {
-    public const string Version = "1.2.10";
+    public const string Version = "1.2.20";
     public const string CredentialTarget = "gemini:antigravity";
+    public const string UnifiedCredentialTarget = "gemini:antigravity-unified";
+    public const string UnifiedCredentialUser = "antigravity-unified";
+    public const string UnifiedSessionFlagFileName = "antigravity-unified-session";
     public const string WindowsLoginFormat = "agytools.windows-login.v1";
     public const string DpapiProfileFormat = "agytools.dpapi-profile.v1";
     public const string CatalogFormat = "agytools.accounts";
@@ -137,6 +140,12 @@ public sealed class AccountEntry
 
     [JsonPropertyName("alias")]
     public string Alias { get; set; } = string.Empty;
+
+    [JsonPropertyName("note")]
+    public string Note { get; set; } = string.Empty;
+
+    [JsonPropertyName("sort_order")]
+    public int? SortOrder { get; set; }
 
     [JsonPropertyName("first_seen")]
     public string FirstSeen { get; set; } = string.Empty;
@@ -315,6 +324,9 @@ public sealed class AppPreferences
 
     [JsonPropertyName("auto_refresh_minutes")]
     public int AutoRefreshMinutes { get; set; } = 15;
+
+    [JsonPropertyName("skip_starter_auto_refresh")]
+    public bool SkipStarterAutoRefresh { get; set; }
 
     [JsonPropertyName("quota_alerts_enabled")]
     public bool QuotaAlertsEnabled { get; set; } = true;

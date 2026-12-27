@@ -582,7 +582,8 @@ public sealed partial class UsageStatsService
                 if (!Directory.Exists(convDir)) continue;
 
                 var dirHash = Path.GetFileName(dir);
-                var email = ReadInstanceEmail(Path.Combine(acpDir, "antigravity-oauth-token"));
+                var email = ReadInstanceEmail(Path.Combine(acpDir, "antigravity-oauth-token-unified"))
+                            ?? ReadInstanceEmail(Path.Combine(acpDir, "antigravity-oauth-token"));
                 string accountKey;
                 string displayName;
                 if (!string.IsNullOrEmpty(email))

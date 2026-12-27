@@ -166,4 +166,13 @@ public static class QuotaCachePolicy
         var due = GetSnapshotDueUtc(snapshot, lifetime);
         return due.HasValue && now < due.Value;
     }
+
+    public static bool IsAntigravityStarterTier(string? planTier)
+    {
+        if (string.IsNullOrWhiteSpace(planTier)) return false;
+        return planTier.Trim().Contains("antigravity star", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool ShouldSkipAutoRefreshForTier(string? planTier, bool skipStarterAutoRefresh) =>
+        skipStarterAutoRefresh && IsAntigravityStarterTier(planTier);
 }

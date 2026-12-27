@@ -20,6 +20,7 @@
         <StackPanel>
           <TextBlock Text="刷新与排序" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" />
           <CheckBox x:Name="AutoRefreshCheck" Margin="0,10,0,0" FontSize="13" Content="窗口可见时自动更新过期额度" Click="SavePrefs_OnClick" />
+          <CheckBox x:Name="SkipStarterAutoRefreshCheck" Margin="0,8,0,0" FontSize="13" Content="Antigravity Star 账号不再定期自动更新额度（仍可手动刷新）" Click="SavePrefs_OnClick" />
           <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
             <TextBlock Text="缓存有效与刷新周期（分钟，2–60）：" FontSize="13" VerticalAlignment="Center" />
             <TextBox x:Name="RefreshMinutesBox" Width="64" Padding="8,4" Margin="8,0,8,0" FontSize="13" BorderBrush="#D0D5DD" />

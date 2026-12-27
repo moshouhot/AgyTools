@@ -77,13 +77,137 @@ public sealed class StateStore
 
     public static string NowStamp() => DateTimeOffset.UtcNow.ToString("O");
 
-    public List<AccountEntry> ListAccounts()
-    {
-        var doc = ReadSnapshot();
-        return doc.Accounts
-            .OrderBy(a => a.FirstSeen, StringComparer.Ordinal)
+    public List<AccountEntry> ListAccounts() => SortAccountsUnsafe(ReadSnapshot().Accounts);
+
+    private static List<AccountEntry> SortAccountsUnsafe(IEnumerable<AccountEntry> accounts) =>
+        accounts
+            .OrderBy(a => a.SortOrder.HasValue ? 0 : 1)
+            .ThenBy(a => a.SortOrder ?? int.MaxValue)
+            .ThenBy(a => a.FirstSeen, StringComparer.Ordinal)
             .ThenBy(a => a.Email, StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+    public static List<string> ComputeMovedOrder(IReadOnlyList<string> currentOrder, string sourceEmail, string targetEmail)
+    {
+        var list = currentOrder
+            .Where(e => !string.IsNullOrWhiteSpace(e))
+            .Select(e => e.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (list.Count <= 1 || string.IsNullOrWhiteSpace(sourceEmail) || string.IsNullOrWhiteSpace(targetEmail))
+            return list;
+
+        var src = sourceEmail.Trim().ToLowerInvariant();
+        var dst = targetEmail.Trim().ToLowerInvariant();
+        if (src.Equals(dst, StringComparison.OrdinalIgnoreCase))
+            return list;
+
+        var srcIdx = list.FindIndex(e => e.Equals(src, StringComparison.OrdinalIgnoreCase));
+        var dstIdx = list.FindIndex(e => e.Equals(dst, StringComparison.OrdinalIgnoreCase));
+        if (srcIdx < 0 || dstIdx < 0 || srcIdx == dstIdx)
+            return list;
+
+        var item = list[srcIdx];
+        list.RemoveAt(srcIdx);
+        list.Insert(dstIdx, item);
+        return list;
+    }
+
+    /// <summary>
+    /// Applies a reordered visible subset back into the full account order, keeping
+    /// all non-visible accounts at their original slots.
+    /// </summary>
+    public static List<string> MergeVisibleOrder(IReadOnlyList<string> fullOrder, IReadOnlyList<string> reorderedVisible)
+    {
+        var full = fullOrder
+            .Where(e => !string.IsNullOrWhiteSpace(e))
+            .Select(e => e.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var visible = reorderedVisible
+            .Where(e => !string.IsNullOrWhiteSpace(e))
+            .Select(e => e.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(e => full.Contains(e, StringComparer.OrdinalIgnoreCase))
+            .ToList();
+        if (visible.Count <= 1) return full;
+
+        var visibleSet = new HashSet<string>(visible, StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>(full.Count);
+        var nextVisible = 0;
+        foreach (var email in full)
+        {
+            if (visibleSet.Contains(email))
+                result.Add(visible[nextVisible++]);
+            else
+                result.Add(email);
+        }
+        return result;
+    }
+
+    public List<string> ReorderAccounts(IReadOnlyList<string> orderedEmails, bool switchToFixedOrder = false)
+    {
+        return Mutate(doc =>
+        {
+            var currentSorted = SortAccountsUnsafe(doc.Accounts);
+            if (currentSorted.Count == 0) return new List<string>();
+
+            var byEmail = currentSorted.ToDictionary(a => a.Email, StringComparer.OrdinalIgnoreCase);
+            var finalList = new List<AccountEntry>(currentSorted.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var raw in orderedEmails)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var key = raw.Trim().ToLowerInvariant();
+                if (seen.Add(key) && byEmail.TryGetValue(key, out var acc))
+                    finalList.Add(acc);
+            }
+            foreach (var acc in currentSorted)
+            {
+                if (seen.Add(acc.Email))
+                    finalList.Add(acc);
+            }
+
+            for (var i = 0; i < finalList.Count; i++)
+                finalList[i].SortOrder = i;
+
+            if (switchToFixedOrder && doc.Preferences.OrderMode == "current_first")
+                doc.Preferences.OrderMode = "fixed";
+
+            return finalList.Select(a => a.Email).ToList();
+        });
+    }
+
+    public (List<string> Order, bool SwitchedToFixedOrder) MoveAccount(
+        string sourceEmail, string targetEmail, bool switchToFixedOrder = false)
+    {
+        var src = Validation.NormalizeEmail(sourceEmail);
+        var dst = Validation.NormalizeEmail(targetEmail);
+        return Mutate(doc =>
+        {
+            var currentSorted = SortAccountsUnsafe(doc.Accounts);
+            var currentEmails = currentSorted.Select(a => a.Email).ToList();
+            var movedEmails = ComputeMovedOrder(currentEmails, src, dst);
+            var changed = !currentEmails.SequenceEqual(movedEmails, StringComparer.OrdinalIgnoreCase);
+            if (!changed)
+                return (currentEmails, false);
+
+            var byEmail = currentSorted.ToDictionary(a => a.Email, StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < movedEmails.Count; i++)
+            {
+                if (byEmail.TryGetValue(movedEmails[i], out var acc))
+                    acc.SortOrder = i;
+            }
+
+            var switched = false;
+            if (switchToFixedOrder && doc.Preferences.OrderMode == "current_first")
+            {
+                doc.Preferences.OrderMode = "fixed";
+                switched = true;
+            }
+            return (movedEmails, switched);
+        });
     }
 
     public string AddAccount(string email, string alias)
@@ -110,6 +234,19 @@ public sealed class StateStore
                 ?? throw new DomainException("account_missing", "This account is not recorded.");
             acc.Alias = lbl;
             return key;
+        });
+    }
+
+    public string SetAccountNote(string email, string? note)
+    {
+        var key = Validation.NormalizeEmail(email);
+        var cleaned = Validation.SanitizeNote(note);
+        return Mutate(doc =>
+        {
+            var acc = doc.Accounts.FirstOrDefault(a => a.Email.Equals(key, StringComparison.OrdinalIgnoreCase))
+                ?? throw new DomainException("account_missing", "This account is not recorded.");
+            acc.Note = cleaned;
+            return cleaned;
         });
     }
 
@@ -141,6 +278,8 @@ public sealed class StateStore
             {
                 Email = key,
                 Alias = entry.Alias,
+                Note = Validation.SanitizeNote(entry.Note),
+                SortOrder = entry.SortOrder,
                 FirstSeen = string.IsNullOrWhiteSpace(entry.FirstSeen) ? NowStamp() : entry.FirstSeen,
                 Snapshot = entry.Snapshot,
                 QuotaValue = entry.QuotaValue,
@@ -150,26 +289,37 @@ public sealed class StateStore
         });
     }
 
-    public (int Added, int SkippedExisting) MergeCatalog(IReadOnlyList<(string Email, string Alias)> entries)
+    public (int Added, int SkippedExisting) MergeCatalog(IReadOnlyList<(string Email, string Alias)> entries) =>
+        MergeCatalog(entries.Select(e => (e.Email, e.Alias, string.Empty)).ToList());
+
+    public (int Added, int SkippedExisting) MergeCatalog(IReadOnlyList<(string Email, string Alias, string Note)> entries)
     {
         return Mutate(doc =>
         {
             var added = 0;
-            var existing = doc.Accounts.Select(a => a.Email).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var byEmail = doc.Accounts.ToDictionary(a => a.Email, StringComparer.OrdinalIgnoreCase);
             var baseTime = DateTimeOffset.UtcNow;
             for (var i = 0; i < entries.Count; i++)
             {
-                var (email, alias) = entries[i];
+                var (email, alias, rawNote) = entries[i];
+                var note = Validation.SanitizeNote(rawNote);
                 doc.RemovedEmails.Remove(email);
-                if (existing.Add(email))
+                if (!byEmail.TryGetValue(email, out var existingAcc))
                 {
-                    doc.Accounts.Add(new AccountEntry
+                    var created = new AccountEntry
                     {
                         Email = email,
                         Alias = alias,
+                        Note = note,
                         FirstSeen = baseTime.AddTicks(i).ToString("O"),
-                    });
+                    };
+                    doc.Accounts.Add(created);
+                    byEmail[email] = created;
                     added++;
+                }
+                else if (string.IsNullOrWhiteSpace(existingAcc.Note) && !string.IsNullOrEmpty(note))
+                {
+                    existingAcc.Note = note;
                 }
             }
             return (added, entries.Count - added);

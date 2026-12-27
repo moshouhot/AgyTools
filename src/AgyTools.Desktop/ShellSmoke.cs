@@ -32,9 +32,11 @@ public static class ShellSmoke
         var cli = new OfflineCli();
         var profiles = new ProfileService(store, cli, slot, logger);
         var transfer = new TransferService(store, profiles);
-        var updater = new UpdaterService(store, cli, logger, _ => []);
         using var noNet = new NoNetworkHandler();
         using var http = new HttpClient(noNet);
+        using var manifest = new OfflineReleaseManifest();
+        using var releaseHttp = new HttpClient(manifest);
+        var updater = new UpdaterService(store, cli, logger, _ => [], releaseClient: releaseHttp);
         var notify = new NotificationService(store, http);
         var interval = new QueryInterval(store);
         var usageStats = new UsageStatsService(paths, logger, t3UserDataDir: Path.Combine(root, "empty-t3"), httpClient: null);
@@ -99,6 +101,7 @@ public static class ShellSmoke
             var studio = doc.Accounts.FirstOrDefault(a => a.Email == "studio@example.test");
             if (studio is not null)
             {
+                studio.Note = "主力开发";
                 studio.Snapshot = new QuotaSnapshot
                 {
                     CapturedAt = nowIso,
@@ -131,9 +134,27 @@ public static class ShellSmoke
         var window = new ShellWindow(store, cli, profiles, transfer, updater, notify, interval, logger, () => { }, smoke: true, usageStats: usageStats);
         try
         {
-            window.Updates.SetSmokeVersion("1.5.15", @"C:\Users\Demo\AppData\Local\agy\bin\agy.exe", verified: true);
             window.Show();
             await window.InitializeAsync();
+
+            var updateStatus = (System.Windows.Controls.TextBlock)window.Updates.FindName("UpdateAvailabilityText");
+            var installedVersion = (System.Windows.Controls.TextBlock)window.Updates.FindName("VersionText");
+            var channelLabel = (System.Windows.Controls.TextBlock)window.Updates.FindName("ChannelVersionLabel");
+            var channelVersion = (System.Windows.Controls.TextBlock)window.Updates.FindName("ChannelVersionText");
+            manifest.Available = false;
+            await window.Updates.ProbeVersionAsync();
+            if (installedVersion.Text != "1.5.27" || channelVersion.Text != "—" ||
+                !updateStatus.Text.Contains("暂时无法检查更新", StringComparison.Ordinal))
+                throw new InvalidOperationException("Unavailable manifest did not preserve the installed version.");
+            manifest.Available = true;
+            manifest.Version = "1.5.27";
+            await window.Updates.ProbeVersionAsync();
+            if (channelLabel.Text != "官方 Windows 版本" || channelVersion.Text != "1.5.27" || updateStatus.Text != "已是最新")
+                throw new InvalidOperationException("The up-to-date state incorrectly presented an available update.");
+            manifest.Version = "1.5.30";
+            await window.Updates.ProbeVersionAsync();
+            if (channelLabel.Text != "可更新版本" || channelVersion.Text != "1.5.30" || updateStatus.Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("Online update availability did not reach the updates page.");
 
             foreach (var page in new[] { "accounts", "updates", "telegram", "settings" })
             {
@@ -142,6 +163,14 @@ public static class ShellSmoke
                 window.UpdateLayout();
                 if (window.CurrentPage != page)
                     throw new InvalidOperationException($"Navigation failed: {page}");
+                if (page == "updates")
+                {
+                    var left = installedVersion.TranslatePoint(new System.Windows.Point(), window);
+                    var right = channelVersion.TranslatePoint(new System.Windows.Point(), window);
+                    if (right.X <= left.X + installedVersion.ActualWidth || Math.Abs(left.Y - right.Y) > 1 ||
+                        installedVersion.FontSize != channelVersion.FontSize || installedVersion.FontWeight != channelVersion.FontWeight)
+                        throw new InvalidOperationException("Installed and available versions must be aligned side by side at equal size and weight.");
+                }
                 foreach (var scale in new[] { 1.0, 1.5 })
                     Capture(window, Path.Combine(output, $"{page}-{scale:0.0}.png"), scale);
             }
@@ -349,6 +378,18 @@ public static class ShellSmoke
         }
     }
 
+    private sealed class OfflineReleaseManifest : HttpMessageHandler
+    {
+        public bool Available { get; set; }
+        public string Version { get; set; } = "1.5.30";
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(Available ? System.Net.HttpStatusCode.OK : System.Net.HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { version = Version })),
+            });
+    }
+
     private sealed class OfflineSlot : ICredentialSlot
     {
         public WindowsCredentialData? Get() => null;
@@ -359,7 +400,7 @@ public static class ShellSmoke
     private sealed class OfflineCli : IAgyCliService
     {
         public string LocateAgy(string? selectedPath = null) => @"C:\agy.exe";
-        public Task<CliProbeResult> ProbeAsync(string? selectedPath = null, CancellationToken ct = default) => Task.FromResult(new CliProbeResult(@"C:\agy.exe", "1.5.15"));
+        public Task<CliProbeResult> ProbeAsync(string? selectedPath = null, CancellationToken ct = default) => Task.FromResult(new CliProbeResult(@"C:\Users\Demo.Desktop-Workstation\AppData\Local\agy\bin\agy.exe", "1.5.27"));
         public bool IsVersionVerified(CliProbeResult probe, StateStore? store = null) => true;
         public Task<CliProbeResult> VerifyVersionCompatibilityAsync(string? selectedPath, StateStore store, CancellationToken ct = default) => ProbeAsync(selectedPath, ct);
         public Task<QueryObservation> QueryDefaultAsync(string? selectedPath = null, StateStore? store = null, CancellationToken ct = default) => throw new InvalidOperationException("disabled");

@@ -35,6 +35,32 @@ public static partial class Validation
         return trimmed;
     }
 
+    public const int MaxNoteLength = 60;
+
+    public static string SanitizeNote(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        var sb = new StringBuilder(Math.Min(value.Length, MaxNoteLength));
+        var prevSpace = false;
+        foreach (var ch in value)
+        {
+            if (ch is '\r' or '\n' or '\t' or ' ')
+            {
+                if (sb.Length > 0 && !prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+                continue;
+            }
+            if (char.IsControl(ch)) continue;
+            sb.Append(ch);
+            prevSpace = false;
+            if (sb.Length >= MaxNoteLength) break;
+        }
+        return sb.ToString().Trim();
+    }
+
     public static string ValidateConversationId(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || !Guid.TryParse(value.Trim(), out var guid))

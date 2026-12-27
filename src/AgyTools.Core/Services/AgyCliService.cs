@@ -17,6 +17,8 @@ public interface IAgyCliService
     bool IsVersionVerified(CliProbeResult probe, StateStore? store = null);
     Task<CliProbeResult> VerifyVersionCompatibilityAsync(string? selectedPath, StateStore store, CancellationToken cancellationToken = default);
     Task<QueryObservation> QueryDefaultAsync(string? selectedPath = null, StateStore? store = null, CancellationToken cancellationToken = default);
+    Task<QueryObservation> VerifyDefaultIdentityAsync(string? selectedPath = null, StateStore? store = null, CancellationToken cancellationToken = default) =>
+        QueryDefaultAsync(selectedPath, store, cancellationToken);
     Task<(QueryObservation Observation, LoginProfilePayload Renewed)> QueryProfileAsync(
         LoginProfilePayload payload, string? selectedPath = null, StateStore? store = null, CancellationToken cancellationToken = default);
     Task<(QueryObservation Observation, LoginProfilePayload Payload)> QueryNewLoginAsync(
@@ -60,6 +62,9 @@ public sealed partial class AgyCliService : IAgyCliService
     [GeneratedRegex(@"^I\d{4} [^\n]+ server_oauth\.go:\d+\] OAuth: authenticated successfully as (\S+)\s*$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     private static partial Regex AuthLineRegex();
 
+    [GeneratedRegex(@"^Signed in as:?\s+([^\s()]+@[^\s()]+)", RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LoginStatusEmailRegex();
+
     [GeneratedRegex(@"authentication required|not (?:logged|signed)[ -]in", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SignedOutRegex();
 
@@ -80,6 +85,37 @@ public sealed partial class AgyCliService : IAgyCliService
 
     [GeneratedRegex(@" Remaining$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RemainingSuffixRegex();
+
+    private static readonly string[] SanitizedChildEnvVars =
+    [
+        "GEMINI_HOME",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "AGY_ACP_FORCE_FILE_STORAGE",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+    ];
+
+    private static void ConfigureAgyChildEnv(ProcessStartInfo psi, bool isolatedFileMode)
+    {
+        foreach (var key in SanitizedChildEnvVars)
+            psi.Environment.Remove(key);
+        psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+        if (isolatedFileMode)
+            psi.Environment["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 1";
+    }
+
+    private static bool IsIsolatedFileStorageConfirmed(string logs) =>
+        logs.Contains("Using file-based token storage because SSH session detected", StringComparison.Ordinal) ||
+        logs.Contains("Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set", StringComparison.Ordinal);
+
+    private static string ResolveIsolatedCredReadPath(string geminiDir, string defaultCredPath)
+    {
+        var unifiedPath = Path.Combine(geminiDir, "antigravity-cli", "antigravity-oauth-token-unified");
+        if (File.Exists(unifiedPath)) return unifiedPath;
+        return defaultCredPath;
+    }
 
     public static bool IsAllowedVerificationUrl(string? value)
     {
@@ -314,14 +350,13 @@ public sealed partial class AgyCliService : IAgyCliService
             psi.ArgumentList.Add("acp");
             psi.ArgumentList.Add("--log-file");
             psi.ArgumentList.Add(logFile);
-            psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+            ConfigureAgyChildEnv(psi, isolatedFileMode: !string.IsNullOrEmpty(isolatedGeminiDir));
             if (!string.IsNullOrEmpty(isolatedGeminiDir))
             {
                 psi.ArgumentList.Add("--gemini-dir");
                 psi.ArgumentList.Add(isolatedGeminiDir);
                 psi.ArgumentList.Add("--app-data-dir");
                 psi.ArgumentList.Add("antigravity-cli");
-                psi.Environment["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 1";
             }
 
             using var proc = Process.Start(psi);
@@ -371,7 +406,7 @@ public sealed partial class AgyCliService : IAgyCliService
                 if (!string.IsNullOrEmpty(isolatedGeminiDir))
                 {
                     var logs = ReadBoundedText(logFile);
-                    if (!logs.Contains("Using file-based token storage because SSH session detected", StringComparison.Ordinal))
+                    if (!IsIsolatedFileStorageConfirmed(logs))
                         return null;
                 }
                 return tier;
@@ -388,6 +423,80 @@ public sealed partial class AgyCliService : IAgyCliService
         {
             return null;
         }
+    }
+
+    public static string? ParseLoginStatusEmail(string stdout)
+    {
+        if (string.IsNullOrWhiteSpace(stdout)) return null;
+        var clean = AnsiRegex().Replace(stdout, string.Empty);
+        var match = LoginStatusEmailRegex().Match(clean);
+        if (!match.Success) return null;
+        var raw = match.Groups[1].Value.TrimEnd('.', ',', ';', ')');
+        try { return Validation.NormalizeEmail(raw); }
+        catch { return null; }
+    }
+
+    private static string? TryGetCachedPlanTier(StateStore? store, string email)
+    {
+        if (store is null || string.IsNullOrWhiteSpace(email)) return null;
+        try
+        {
+            var tier = store.ReadSnapshot().Accounts
+                .FirstOrDefault(a => a.Email.Equals(email, StringComparison.OrdinalIgnoreCase))
+                ?.Snapshot?.PlanTier;
+            return string.IsNullOrWhiteSpace(tier) ? null : tier;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<QueryObservation> VerifyDefaultIdentityAsync(
+        string? selectedPath = null, StateStore? store = null, CancellationToken cancellationToken = default)
+    {
+        var exe = LocateAgy(selectedPath);
+        var tempDir = CreateTempDir("AgyTools-id-");
+        try
+        {
+            var (exitCode, stdout, stderr) = await RunCaptureAsync(
+                exe, ["login", "--status"], tempDir, extraEnv: null, TimeSpan.FromSeconds(12),
+                cancellationToken, isolatedFileMode: false);
+
+            if (exitCode == 0)
+            {
+                var email = ParseLoginStatusEmail(stdout);
+                if (!string.IsNullOrEmpty(email))
+                {
+                    return new QueryObservation
+                    {
+                        Email = email,
+                        QuotaReady = false,
+                        Snapshot = new QuotaSnapshot
+                        {
+                            CapturedAt = DateTimeOffset.UtcNow.ToString("O"),
+                            PlanTier = TryGetCachedPlanTier(store, email),
+                        },
+                    };
+                }
+            }
+            else
+            {
+                if (SignedOutRegex().IsMatch(stderr))
+                    throw new DomainException("agy_sign_in_required", "The CLI needs an official sign-in.");
+                if (RateLimitErrorRegex().IsMatch(stderr))
+                    throw new DomainException("usage_rate_limited", "The AGY service rate-limited requests; cooling down.");
+                if (NetworkErrorRegex().IsMatch(stderr))
+                    throw new DomainException("usage_network", "Could not reach the AGY service to verify identity.");
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
+        }
+
+        // Older agy versions (e.g. 1.5.x) without `login --status` transparently fall back to full `/usage` verification.
+        return await QueryDefaultAsync(selectedPath, store, cancellationToken);
     }
 
     public async Task<QueryObservation> QueryDefaultAsync(string? selectedPath = null, StateStore? store = null, CancellationToken cancellationToken = default)
@@ -430,7 +539,6 @@ public sealed partial class AgyCliService : IAgyCliService
                 "--log-file", logFile, "--output-format", "text",
                 "--print-timeout", "15s", "-p", "/usage",
             };
-            var env = new Dictionary<string, string> { ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true" };
             string? credPath = null;
             if (payload is not null)
             {
@@ -438,16 +546,17 @@ public sealed partial class AgyCliService : IAgyCliService
                 credPath = Path.Combine(gemini, "antigravity-cli", "antigravity-oauth-token");
                 Directory.CreateDirectory(Path.GetDirectoryName(credPath)!);
                 File.WriteAllText(credPath, payload.Windows.Data, new UTF8Encoding(false));
-                env["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 1";
                 args.InsertRange(0, ["--gemini_dir", gemini]);
             }
 
-            var (exitCode, stdout, stderr) = await RunCaptureAsync(probe.Path, args, tempDir, env, TimeSpan.FromSeconds(23), cancellationToken);
+            var (exitCode, stdout, stderr) = await RunCaptureAsync(
+                probe.Path, args, tempDir, extraEnv: null, TimeSpan.FromSeconds(23), cancellationToken,
+                isolatedFileMode: payload is not null);
             var logs = ReadBoundedText(logFile);
             var email = ExtractAuthenticatedEmail(logs);
             if (payload is not null)
             {
-                if (!logs.Contains("Using file-based token storage because SSH session detected", StringComparison.Ordinal))
+                if (!IsIsolatedFileStorageConfirmed(logs))
                     throw new DomainException("usage_not_isolated", "The CLI did not confirm the private file backend.");
                 if (email is not null && !string.IsNullOrEmpty(payload.Email) &&
                     !email.Equals(payload.Email, StringComparison.OrdinalIgnoreCase))
@@ -472,12 +581,16 @@ public sealed partial class AgyCliService : IAgyCliService
             {
                 if (logs.Contains("Failed to save refreshed token", StringComparison.Ordinal))
                     throw new DomainException("usage_profile_save", "The CLI could not save the renewed file login.");
-                var rawBytes = File.ReadAllBytes(credPath);
+                var actualCredPath = ResolveIsolatedCredReadPath(Path.Combine(tempDir, "gemini"), credPath);
+                var rawBytes = File.ReadAllBytes(actualCredPath);
                 if (rawBytes.Length > 65536)
                     throw new DomainException("backup_format", "The file login exceeded its size limit.");
                 string rawText;
                 try { rawText = new UTF8Encoding(false, true).GetString(rawBytes); }
                 catch (DecoderFallbackException) { throw new DomainException("backup_format", "The file login has invalid encoding."); }
+                var user = payload.Windows.User;
+                if (string.IsNullOrEmpty(user) && WindowsCredentialSlot.IsUnifiedCredentialData(rawText))
+                    user = AppConstants.UnifiedCredentialUser;
                 renewed = Validation.ValidateProfilePayload(new LoginProfilePayload
                 {
                     Format = AppConstants.WindowsLoginFormat,
@@ -486,7 +599,7 @@ public sealed partial class AgyCliService : IAgyCliService
                     {
                         Data = rawText,
                         Persist = payload.Windows.Persist,
-                        User = payload.Windows.User,
+                        User = user,
                         Comment = payload.Windows.Comment,
                     },
                 });
@@ -496,10 +609,14 @@ public sealed partial class AgyCliService : IAgyCliService
             string? planTier = null;
             if (!string.IsNullOrEmpty(email) && !cancellationToken.IsCancellationRequested)
             {
-                var isolatedGemini = payload is not null && credPath is not null
-                    ? Path.Combine(tempDir, "gemini")
-                    : null;
-                planTier = await QueryPlanTierViaAcpAsync(probe.Path, tempDir, isolatedGemini, cancellationToken);
+                planTier = TryGetCachedPlanTier(store, email);
+                if (string.IsNullOrEmpty(planTier))
+                {
+                    var isolatedGemini = payload is not null && credPath is not null
+                        ? Path.Combine(tempDir, "gemini")
+                        : null;
+                    planTier = await QueryPlanTierViaAcpAsync(probe.Path, tempDir, isolatedGemini, cancellationToken);
+                }
             }
             var observation = new QueryObservation
             {
@@ -560,8 +677,7 @@ public sealed partial class AgyCliService : IAgyCliService
             psi.ArgumentList.Add(gemini);
             psi.ArgumentList.Add("--log-file");
             psi.ArgumentList.Add(logFile);
-            psi.Environment["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 1";
-            psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+            ConfigureAgyChildEnv(psi, isolatedFileMode: true);
 
             using var proc = Process.Start(psi) ?? throw new DomainException("agy_launch_failed", "Could not start the official login process.");
             try
@@ -653,16 +769,25 @@ public sealed partial class AgyCliService : IAgyCliService
 
                 if (proc.ExitCode != 0)
                     throw new DomainException("login_failed", "The official login was not completed; start again.");
-                if (!ReadBoundedText(logFile).Contains("Using file-based token storage because SSH session detected", StringComparison.Ordinal))
+                if (!IsIsolatedFileStorageConfirmed(ReadBoundedText(logFile)))
                     throw new DomainException("usage_not_isolated", "The private login backend was not confirmed.");
 
-                var credFile = Path.Combine(gemini, "antigravity-cli", "antigravity-oauth-token");
+                var defaultCredFile = Path.Combine(gemini, "antigravity-cli", "antigravity-oauth-token");
+                var credFile = ResolveIsolatedCredReadPath(gemini, defaultCredFile);
                 if (!File.Exists(credFile))
                     throw new DomainException("login_failed", "No token file was written by the login process.");
                 var raw = File.ReadAllBytes(credFile);
                 if (raw.Length > 65536)
                     throw new DomainException("backup_format", "The file login exceeded its size limit.");
-                var windows = new WindowsCredentialData { Data = Encoding.UTF8.GetString(raw), Persist = 2 };
+                var rawText = Encoding.UTF8.GetString(raw);
+                var isUnified = credFile.EndsWith("-unified", StringComparison.OrdinalIgnoreCase) ||
+                                WindowsCredentialSlot.IsUnifiedCredentialData(rawText);
+                var windows = new WindowsCredentialData
+                {
+                    Data = rawText,
+                    User = isUnified ? AppConstants.UnifiedCredentialUser : null,
+                    Persist = 2,
+                };
 
                 onProgress?.Invoke(new LoginProgressEvent("checking"));
                 var (obs, payload) = await interval.RunAsync(
@@ -693,7 +818,8 @@ public sealed partial class AgyCliService : IAgyCliService
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunCaptureAsync(
         string exe, IEnumerable<string> args, string workingDir,
-        Dictionary<string, string>? extraEnv, TimeSpan timeout, CancellationToken cancellationToken)
+        Dictionary<string, string>? extraEnv, TimeSpan timeout, CancellationToken cancellationToken,
+        bool? isolatedFileMode = null)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -707,6 +833,8 @@ public sealed partial class AgyCliService : IAgyCliService
             StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var arg in args) psi.ArgumentList.Add(arg);
+        if (isolatedFileMode.HasValue)
+            ConfigureAgyChildEnv(psi, isolatedFileMode.Value);
         if (extraEnv is not null)
             foreach (var (k, v) in extraEnv) psi.Environment[k] = v;
 

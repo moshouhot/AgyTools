@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -41,6 +42,11 @@ internal static class Program
             await Run("Switch process guard: Antigravity Desktop & agy.exe detection + force-restart", TestSwitchProcessGuardAndAntigravityRestartAsync);
             await Run("UsageStatsService: isolated T3 SQLite+Protobuf scan, Union-Find dedupe, same-email merge & tiered pricing", () => TestUsageStatsServiceAsync(root));
             await Run("QuotaValueEstimator: self-calibration, same-tier peer pooling, weekly cap & reset persistence", () => TestQuotaValueEstimationAsync(root));
+            await Run("AccountNote: sanitization, persistence, undo restore, zip export/import & CLI output", () => TestAccountNotesAsync(root));
+            await Run("Unified/legacy dual-slot WindowsCredentialSlot & cross-slot SwitchAsync + rollback", () => TestUnifiedCredentialSlotAndSwitchAsync(root));
+            await Run("Fast login --status identity parser", TestLoginStatusParserAsync);
+            await Run("AccountOrder: ComputeMovedOrder, ReorderAccounts, MoveAccount, current_first switch, undo & CLI output", () => TestAccountOrderPersistenceAsync(root));
+            await Run("SkipStarterAutoRefresh: Antigravity Starter tier detection & preference persistence", () => TestSkipStarterAutoRefreshAsync(root));
 
             Console.WriteLine($"ALL {_passed} C# SMOKE TESTS PASSED.");
             return 0;
@@ -427,6 +433,39 @@ internal static class Program
         var updater = new UpdaterService(store, cli, logger, _ => [new RunningProcessInfo(9999, "agy.exe", @"C:\agy.exe")]);
         var rec = await updater.RunOfficialUpdateAsync();
         Assert(rec.Status == "busy" && rec.RunningPids is [9999], "updater must report busy when agy.exe running");
+
+        var status = HttpStatusCode.OK;
+        const string published = "1.5.30";
+        var body = "{\"version\":\"" + published + "\"}";
+        using var handler = new ManifestFixtureHandler(request =>
+        {
+            var expectedPlatform = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "windows_arm64" : "windows_amd64";
+            Assert(request.Method == HttpMethod.Get &&
+                   request.RequestUri?.AbsolutePath == $"/manifests/{expectedPlatform}.json",
+                "version check must read the official manifest for the host architecture");
+            return new HttpResponseMessage(status) { Content = new StringContent(body) };
+        });
+        using var http = new HttpClient(handler);
+        var checker = new UpdaterService(store, cli, logger, releaseClient: http);
+        Assert(await checker.CheckAvailableUpdateAsync("1.5.9") == new AgyUpdateAvailability("update_available", published),
+            "the available version must be compared numerically");
+        Assert(await checker.CheckAvailableUpdateAsync(published + "+local") == new AgyUpdateAvailability("up_to_date", published),
+            "same release with build metadata must be up to date");
+        Assert(await checker.CheckAvailableUpdateAsync("1.5.31") == new AgyUpdateAvailability("local_newer", published),
+            "an older manifest must not be offered as an update");
+        status = HttpStatusCode.ServiceUnavailable;
+        Assert(await checker.CheckAvailableUpdateAsync("1.5.27") == new AgyUpdateAvailability("unavailable"),
+            "an unavailable release feed must not be interpreted as up to date");
+        status = HttpStatusCode.OK;
+        body = "{}";
+        Assert(await checker.CheckAvailableUpdateAsync("1.5.27") == new AgyUpdateAvailability("unavailable"),
+            "a manifest without a release version must not be treated as an update");
+    }
+
+    private sealed class ManifestFixtureHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(respond(request));
     }
 
     private static async Task TestTelegramAndHooksAsync(string root)
@@ -1646,6 +1685,279 @@ internal static class Program
             $"EmailA after reset should retain persisted self-calibration (30/105), got {resLater[EmailA].Available5hUsd}/{resLater[EmailA].AvailableWeeklyUsd}");
     }
 
+    private static async Task TestAccountNotesAsync(string root)
+    {
+        // Sanitization: trim, collapse newlines/tabs/spaces, strip control chars, cap at MaxNoteLength
+        Assert(Validation.SanitizeNote("  主力\r\n  开发\t账号  ") == "主力 开发 账号", "SanitizeNote collapses whitespace");
+        Assert(Validation.SanitizeNote("   \r\n\t ") == "", "SanitizeNote clears whitespace-only");
+        Assert(Validation.SanitizeNote("abc\0def") == "abcdef", "SanitizeNote strips control chars");
+        var overlong = new string('x', 90);
+        Assert(Validation.SanitizeNote(overlong).Length == Validation.MaxNoteLength, "SanitizeNote caps at MaxNoteLength");
+
+        var dir = Path.Combine(root, "notes-src");
+        var paths = new AppPaths(dir, Path.Combine(root, "notes-src-bak"));
+        using var logger = new SafeLogger(paths.LogsDirectory);
+        var store = new StateStore(paths);
+        var slot = new FakeSlot(Sample(EmailA).Windows);
+        var cli = new FakeCli(slot);
+        var profiles = new ProfileService(store, cli, slot, logger);
+        var transfer = new TransferService(store, profiles);
+
+        store.AddAccount(EmailA, "主账号");
+        store.AddAccount(EmailB, "备用");
+
+        var savedA = store.SetAccountNote(EmailA, "  高频主力\n写代码用  ");
+        Assert(savedA == "高频主力 写代码用", $"Unexpected saved note: {savedA}");
+        Assert(store.ListAccounts().First(a => a.Email == EmailA).Note == "高频主力 写代码用", "Note persisted in StateStore");
+
+        // Undo removal preserves note
+        var removed = store.RemoveAccount(EmailA);
+        Assert(removed.Note == "高频主力 写代码用", "Removed entry retains note");
+        store.RestoreRemoved(removed);
+        Assert(store.ListAccounts().First(a => a.Email == EmailA).Note == "高频主力 写代码用", "RestoreRemoved preserves note");
+
+        // Export/Import zip preserves note and fills empty note on existing account without overwriting non-empty local note
+        var zipPath = Path.Combine(root, "notes-bundle.zip");
+        transfer.ExportAccountsZip(zipPath, replace: true);
+
+        var dstDir = Path.Combine(root, "notes-dst");
+        var dstPaths = new AppPaths(dstDir, Path.Combine(root, "notes-dst-bak"));
+        using var dstLogger = new SafeLogger(dstPaths.LogsDirectory);
+        var dstStore = new StateStore(dstPaths);
+        var dstProfiles = new ProfileService(dstStore, cli, new FakeSlot(null), dstLogger);
+        var dstTransfer = new TransferService(dstStore, dstProfiles);
+        dstStore.AddAccount(EmailB, "备用");
+        dstStore.SetAccountNote(EmailB, "本地已有备注");
+
+        dstTransfer.ImportAccountsZip(zipPath);
+        Assert(dstStore.ListAccounts().First(a => a.Email == EmailA).Note == "高频主力 写代码用", "Zip import restores note for new account");
+        Assert(dstStore.ListAccounts().First(a => a.Email == EmailB).Note == "本地已有备注", "Zip import preserves non-empty local note");
+
+        // CLI accounts JSON includes note field
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var code = await CliRunner.RunAsync(["--state-dir", dir, "accounts"], stdout, stderr);
+        Assert(code == 0, $"CLI accounts failed: {stderr}");
+        var json = JsonNode.Parse(stdout.ToString())?.AsObject();
+        var accA = json?["accounts"]?.AsArray().FirstOrDefault(n => n?["email"]?.GetValue<string>() == EmailA);
+        Assert(accA?["note"]?.GetValue<string>() == "高频主力 写代码用", $"CLI accounts note mismatch: {stdout}");
+
+        // Clear note
+        var cleared = store.SetAccountNote(EmailA, "   ");
+        Assert(cleared == "" && store.ListAccounts().First(a => a.Email == EmailA).Note == "", "Clearing note persists empty string");
+    }
+
+    private static async Task TestUnifiedCredentialSlotAndSwitchAsync(string root)
+    {
+        var dir = Path.Combine(root, "unified-slot");
+        var paths = new AppPaths(dir, Path.Combine(root, "unified-slot-bak"));
+        using var logger = new SafeLogger(paths.LogsDirectory);
+        var store = new StateStore(paths);
+        var flagPath = Path.Combine(dir, "gemini-home", AppConstants.UnifiedSessionFlagFileName);
+        Directory.CreateDirectory(Path.GetDirectoryName(flagPath)!);
+
+        var credAUnified = new WindowsCredentialData
+        {
+            Data = JsonSerializer.Serialize(new
+            {
+                token = new { access_token = "ya29.u-a", refresh_token = "1//rt-unified-a", token_type = "Bearer" },
+                auth_method = "consumer",
+                unified = true,
+                id_token_email = EmailA,
+                writer_id = "writer-test-a",
+                fixture_email = EmailA,
+            }),
+            User = AppConstants.UnifiedCredentialUser,
+            Persist = 2,
+        };
+        var credBLegacy = new WindowsCredentialData
+        {
+            Data = JsonSerializer.Serialize(new
+            {
+                token = new { access_token = "ya29.l-b", refresh_token = "1//rt-legacy-b", token_type = "Bearer" },
+                auth_method = "consumer",
+                id_token_email = EmailB,
+                fixture_email = EmailB,
+            }),
+            User = "antigravity",
+            Persist = 2,
+        };
+
+        // Repro agy 1.6.4 unified state: only gemini:antigravity-unified exists + antigravity-unified-session marker; gemini:antigravity is absent.
+        var backend = new InMemoryCredentialBackend();
+        backend.Write(AppConstants.UnifiedCredentialTarget, credAUnified);
+        File.WriteAllBytes(flagPath, []);
+
+        var slot = new WindowsCredentialSlot(
+            AppConstants.CredentialTarget,
+            AppConstants.UnifiedCredentialTarget,
+            flagPath,
+            backend);
+        Assert(slot.Get()?.Equals(credAUnified) == true, "Dual-slot Get must read gemini:antigravity-unified when legacy target is absent");
+
+        // Fallback when marker is missing but unified target exists
+        File.Delete(flagPath);
+        Assert(slot.Get()?.Equals(credAUnified) == true, "Dual-slot Get must fall back to unified target when legacy is absent");
+        File.WriteAllBytes(flagPath, []);
+
+        var cli = new FakeCli(slot);
+        var profiles = new ProfileService(store, cli, slot, logger);
+        profiles.SaveProfile(new LoginProfilePayload { Email = EmailA, Windows = credAUnified });
+        profiles.SaveProfile(new LoginProfilePayload { Email = EmailB, Windows = credBLegacy });
+
+        // 1. Switch Unified (EmailA) -> Legacy (EmailB)
+        var obsB = await profiles.SwitchAsync(EmailB, EmailA);
+        Assert(obsB.Email == EmailB, "Unified->Legacy switch must succeed");
+        Assert(backend.Read(AppConstants.CredentialTarget)?.Equals(credBLegacy) == true, "Legacy target must be written");
+        Assert(backend.Read(AppConstants.UnifiedCredentialTarget) is null, "Unified target must be cleared after switching to legacy");
+        Assert(!File.Exists(flagPath), "Unified session marker must be removed after switching to legacy");
+
+        // 2. Switch Legacy (EmailB) -> Unified (EmailA)
+        var obsA = await profiles.SwitchAsync(EmailA, EmailB);
+        Assert(obsA.Email == EmailA, "Legacy->Unified switch must succeed");
+        Assert(backend.Read(AppConstants.UnifiedCredentialTarget)?.Equals(credAUnified) == true, "Unified target must be written");
+        Assert(backend.Read(AppConstants.CredentialTarget) is null, "Legacy target must be cleared after switching to unified");
+        Assert(File.Exists(flagPath), "Unified session marker must be recreated after switching to unified");
+
+        // 3. Rollback on verification failure: Unified (EmailA) -> Legacy (EmailB) fails -> restores unified slot + flag
+        cli.ForceWrongEmail = EmailC;
+        var reverted = false;
+        try { await profiles.SwitchAsync(EmailB, EmailA); }
+        catch (DomainException ex) when (ex.Code == "switch_reverted") { reverted = true; }
+        cli.ForceWrongEmail = null;
+        Assert(reverted, "Wrong target identity must revert to unified source");
+        Assert(backend.Read(AppConstants.UnifiedCredentialTarget)?.Equals(credAUnified) == true, "Rollback must restore unified target");
+        Assert(backend.Read(AppConstants.CredentialTarget) is null, "Rollback must clear failed legacy target");
+        Assert(File.Exists(flagPath), "Rollback must restore unified session marker");
+
+        // 4. ClearIfUnchanged clears unified target and removes unified session marker
+        Assert(slot.ClearIfUnchanged(credAUnified), "ClearIfUnchanged must clear matching unified credential");
+        Assert(backend.Read(AppConstants.UnifiedCredentialTarget) is null && !File.Exists(flagPath),
+            "ClearIfUnchanged must remove both unified credential and session flag");
+    }
+
+    private static Task TestLoginStatusParserAsync()
+    {
+        Assert(AgyCliService.ParseLoginStatusEmail("Signed in as person@example.test (Google OAuth).\n") == "person@example.test",
+            "Should parse standard login --status output");
+        Assert(AgyCliService.ParseLoginStatusEmail("Signed in as: Studio@Example.Test.\r\n") == "studio@example.test",
+            "Should parse colon variant and normalize email");
+        Assert(AgyCliService.ParseLoginStatusEmail("\x1b[32mSigned in as first@example.test (Google OAuth).\x1b[0m") == "first@example.test",
+            "Should strip ANSI escapes");
+        Assert(AgyCliService.ParseLoginStatusEmail("Error: not signed in") is null,
+            "Should reject non-matching output");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestAccountOrderPersistenceAsync(string root)
+    {
+        // Pure order calculation checks
+        var baseOrder = new[] { EmailA, EmailB, EmailC };
+        var movedForward = StateStore.ComputeMovedOrder(baseOrder, EmailA, EmailC);
+        Assert(movedForward.SequenceEqual([EmailB, EmailC, EmailA]), $"Expected [B,C,A], got [{string.Join(',', movedForward)}]");
+        var movedBackward = StateStore.ComputeMovedOrder(baseOrder, EmailC, EmailA);
+        Assert(movedBackward.SequenceEqual([EmailC, EmailA, EmailB]), $"Expected [C,A,B], got [{string.Join(',', movedBackward)}]");
+        var noopSame = StateStore.ComputeMovedOrder(baseOrder, EmailB, EmailB);
+        Assert(noopSame.SequenceEqual(baseOrder), "Same source and target must be no-op");
+        var noopUnknown = StateStore.ComputeMovedOrder(baseOrder, "missing@example.test", EmailA);
+        Assert(noopUnknown.SequenceEqual(baseOrder), "Unknown email must be no-op");
+
+        // Filtered visible-subset reorder merge keeps hidden accounts at their original slots
+        const string emailD0 = "fourth@example.test";
+        var mergedSubset = StateStore.MergeVisibleOrder([EmailA, EmailB, EmailC, emailD0], [emailD0, EmailB]);
+        Assert(mergedSubset.SequenceEqual([EmailA, emailD0, EmailC, EmailB]),
+            $"MergeVisibleOrder mismatch: [{string.Join(',', mergedSubset)}]");
+        var mergedUnfiltered = StateStore.MergeVisibleOrder([EmailA, EmailB, EmailC], [EmailC, EmailA, EmailB]);
+        Assert(mergedUnfiltered.SequenceEqual([EmailC, EmailA, EmailB]),
+            "MergeVisibleOrder full list mismatch");
+
+        // Persistence & backward compatibility
+        var dir = Path.Combine(root, "order-src");
+        var paths = new AppPaths(dir, Path.Combine(root, "order-bak"));
+        var store = new StateStore(paths);
+        store.AddAccount(EmailA, "A");
+        await Task.Delay(5);
+        store.AddAccount(EmailB, "B");
+        await Task.Delay(5);
+        store.AddAccount(EmailC, "C");
+        Assert(store.ListAccounts().Select(a => a.Email).SequenceEqual([EmailA, EmailB, EmailC]), "Initial FirstSeen order");
+
+        // Reorder with switchToFixedOrder when current_first is enabled
+        store.Mutate(doc => doc.Preferences.OrderMode = "current_first");
+        var reordered = store.ReorderAccounts([EmailC, EmailA, EmailB], switchToFixedOrder: true);
+        Assert(reordered.SequenceEqual([EmailC, EmailA, EmailB]), "ReorderAccounts return order mismatch");
+        Assert(store.ListAccounts().Select(a => a.Email).SequenceEqual([EmailC, EmailA, EmailB]), "Persisted ListAccounts order mismatch");
+        Assert(store.ReadSnapshot().Preferences.OrderMode == "fixed", "Manual reorder must switch current_first to fixed");
+
+        // MoveAccount persists updated SortOrder
+        var (moved, switched) = store.MoveAccount(EmailB, EmailC, switchToFixedOrder: true);
+        Assert(!switched && moved.SequenceEqual([EmailB, EmailC, EmailA]), "MoveAccount order mismatch");
+        Assert(store.ListAccounts().Select(a => a.Email).SequenceEqual([EmailB, EmailC, EmailA]), "ListAccounts after MoveAccount mismatch");
+
+        // Newly added account without SortOrder appends after ordered accounts
+        const string emailD = "fourth@example.test";
+        store.AddAccount(emailD, "D");
+        Assert(store.ListAccounts().Select(a => a.Email).SequenceEqual([EmailB, EmailC, EmailA, emailD]),
+            "New unordered account must append after explicitly ordered accounts");
+
+        // Undo removal preserves SortOrder position
+        var removedC = store.RemoveAccount(EmailC);
+        Assert(removedC.SortOrder == 1, $"Removed account should keep SortOrder=1, got {removedC.SortOrder}");
+        store.RestoreRemoved(removedC);
+        Assert(store.ListAccounts().Select(a => a.Email).SequenceEqual([EmailB, EmailC, EmailA, emailD]),
+            "RestoreRemoved must restore original custom SortOrder position");
+
+        // CLI accounts JSON exposes sort_order in custom order
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var code = await CliRunner.RunAsync(["--state-dir", dir, "accounts"], stdout, stderr);
+        Assert(code == 0, $"CLI accounts failed: {stderr}");
+        var arr = JsonNode.Parse(stdout.ToString())?["accounts"]?.AsArray();
+        Assert(arr is not null && arr.Count == 4, "Expected 4 accounts in CLI output");
+        Assert(arr![0]?["email"]?.GetValue<string>() == EmailB && arr[0]?["sort_order"]?.GetValue<int>() == 0,
+            $"CLI accounts custom order/sort_order mismatch: {stdout}");
+        Assert(arr[3]?["email"]?.GetValue<string>() == emailD && arr[3]?["sort_order"] is null,
+            $"CLI accounts unordered trailing account mismatch: {stdout}");
+    }
+
+    private static Task TestSkipStarterAutoRefreshAsync(string root)
+    {
+        Assert(QuotaCachePolicy.IsAntigravityStarterTier("Antigravity Starter Quota"), "Full Starter tier string should match");
+        Assert(QuotaCachePolicy.IsAntigravityStarterTier("Antigravity Star"), "Abbreviated Star tier string should match");
+        Assert(QuotaCachePolicy.IsAntigravityStarterTier("  antigravity starter quota  "), "Case-insensitive Starter match");
+        Assert(!QuotaCachePolicy.IsAntigravityStarterTier("Google AI Pro"), "Pro must not match Starter");
+        Assert(!QuotaCachePolicy.IsAntigravityStarterTier("Google AI Ultra"), "Ultra must not match Starter");
+        Assert(!QuotaCachePolicy.IsAntigravityStarterTier("Free"), "Free must not match Starter");
+        Assert(!QuotaCachePolicy.IsAntigravityStarterTier(null), "Null must not match Starter");
+
+        Assert(!QuotaCachePolicy.ShouldSkipAutoRefreshForTier("Antigravity Starter Quota", skipStarterAutoRefresh: false),
+            "Disabled setting must not skip Starter");
+        Assert(QuotaCachePolicy.ShouldSkipAutoRefreshForTier("Antigravity Starter Quota", skipStarterAutoRefresh: true),
+            "Enabled setting must skip Starter");
+        Assert(!QuotaCachePolicy.ShouldSkipAutoRefreshForTier("Google AI Pro", skipStarterAutoRefresh: true),
+            "Enabled setting must never skip Pro");
+
+        var dir = Path.Combine(root, "starter-pref");
+        var paths = new AppPaths(dir, Path.Combine(root, "starter-pref-bak"));
+        var store = new StateStore(paths);
+        Assert(!store.ReadSnapshot().Preferences.SkipStarterAutoRefresh, "SkipStarterAutoRefresh must default to false");
+        store.Mutate(doc => doc.Preferences.SkipStarterAutoRefresh = true);
+        Assert(store.ReadSnapshot().Preferences.SkipStarterAutoRefresh, "SkipStarterAutoRefresh must persist in state.json");
+        return Task.CompletedTask;
+    }
+
+    private sealed class InMemoryCredentialBackend : IWindowsCredentialBackend
+    {
+        private readonly Dictionary<string, WindowsCredentialData> _store = new(StringComparer.Ordinal);
+        public WindowsCredentialData? Read(string target) => _store.TryGetValue(target, out var v) ? v : null;
+        public void Write(string target, WindowsCredentialData item) => _store[target] = item;
+        public bool Delete(string target)
+        {
+            _store.Remove(target);
+            return true;
+        }
+    }
+
     private sealed class FakeSlot : ICredentialSlot
     {
         private WindowsCredentialData? _val;
@@ -1662,7 +1974,7 @@ internal static class Program
 
     private sealed class FakeCli : IAgyCliService
     {
-        private readonly FakeSlot _slot;
+        private readonly ICredentialSlot _slot;
         public string? ForceWrongEmail { get; set; }
         public string? ForceProfileErrorCode { get; set; }
         public int? FailAfterCalls { get; set; }
@@ -1673,7 +1985,7 @@ internal static class Program
         public int ProfileCalls => _profileCalls;
         public void ResetCalls() { _calls = 0; _profileCalls = 0; }
 
-        public FakeCli(FakeSlot slot) => _slot = slot;
+        public FakeCli(ICredentialSlot slot) => _slot = slot;
         public string LocateAgy(string? selectedPath = null) => @"C:\agy.exe";
         public Task<CliProbeResult> ProbeAsync(string? selectedPath = null, CancellationToken ct = default) =>
             Task.FromResult(new CliProbeResult(@"C:\agy.exe", "1.5.15"));

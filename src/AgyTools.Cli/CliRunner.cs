@@ -262,6 +262,8 @@ public static class CliRunner
                 {
                     email = a.Email,
                     alias = a.Alias,
+                    note = a.Note,
+                    sort_order = a.SortOrder,
                     has_profile = doc.Profiles.ContainsKey(a.Email),
                     has_previous_profile = doc.Profiles.TryGetValue(a.Email, out var pe) && !string.IsNullOrEmpty(pe.Previous),
                     snapshot = a.Snapshot,
@@ -404,19 +406,28 @@ public static class CliRunner
             }
             case "update-status":
             {
-                CommandArgs.Parse(args, [], [], 0, 0, "update-status");
+                var parsed = CommandArgs.Parse(args, ["--check-online"], [], 0, 0, "update-status [--check-online]");
                 var doc = store.ReadSnapshot();
                 object cliInfo;
+                string? installedVersion = null;
                 List<RunningProcessInfo> running = [];
                 try
                 {
                     var p = await cli.ProbeAsync(doc.Preferences.SelectedCliPath, ct);
                     cliInfo = new { path = p.Path, version = p.Version, verified = cli.IsVersionVerified(p, store) };
+                    installedVersion = p.Version;
                     running = updater.GetRunningProcesses(p.Path);
                 }
                 catch (DomainException ex)
                 {
                     cliInfo = new { error = ex.Code };
+                }
+                if (parsed.HasFlag("--check-online"))
+                {
+                    var online = installedVersion is null
+                        ? new AgyUpdateAvailability("not_checked")
+                        : await updater.CheckAvailableUpdateAsync(installedVersion, ct);
+                    return (new { cli = cliInfo, running_processes = running, last_update = doc.Preferences.LastUpdate, online_update = online }, 0);
                 }
                 return (new { cli = cliInfo, running_processes = running, last_update = doc.Preferences.LastUpdate }, 0);
             }
@@ -620,7 +631,8 @@ public static class CliRunner
           switch-guide                  Print official manual /logout switch steps
 
         Update & Telegram Stop Hook commands:
-          update-status                 Show CLI version, running agy.exe PIDs, and last update record
+          update-status [--check-online]
+                                        Show installed version and update history; optionally check the Windows release channel
           update-run [--agy <path>] [--allow-running]
           conversations                 Discover recent Antigravity CLI conversation UUIDs
           bindings                      List bound conversations

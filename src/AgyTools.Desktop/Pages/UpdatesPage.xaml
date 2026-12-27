@@ -7,17 +7,41 @@
     <StackPanel Margin="24,18" MaxWidth="860" HorizontalAlignment="Left">
       <TextBlock Text="版本与更新" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" Margin="0,0,0,14" />
 
-      <!-- Installed CLI Card -->
+      <!-- Installed and available versions -->
       <Border Padding="18" Margin="0,0,0,14" Background="White" BorderBrush="{StaticResource UiBorderBrush}" BorderThickness="1" CornerRadius="8">
+        <Border.Resources>
+          <Style x:Key="VersionNumber" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="24" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{StaticResource UiTextBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+          </Style>
+        </Border.Resources>
         <StackPanel>
-          <TextBlock Text="本机 AGY CLI（agy.exe）" FontSize="12" Foreground="{StaticResource UiMutedBrush}" />
-          <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-            <TextBlock x:Name="VersionText" Text="尚未读取" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource UiTextBrush}" VerticalAlignment="Center" />
-            <Border x:Name="CompatBadge" Margin="12,0,0,0" Padding="8,3" CornerRadius="4" Background="#F2F4F7" VerticalAlignment="Center">
-              <TextBlock x:Name="CompatBadgeText" Text="检测中" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource UiMutedBrush}" />
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Margin="0,0,16,0">
+              <TextBlock Text="当前版本" FontSize="12" Foreground="{StaticResource UiMutedBrush}" />
+              <WrapPanel Margin="0,6,0,0">
+                <TextBlock x:Name="VersionText" Text="—" Style="{StaticResource VersionNumber}" />
+                <Border x:Name="CompatBadge" Margin="12,0,0,0" Padding="8,3" CornerRadius="4" Background="#F2F4F7" VerticalAlignment="Center">
+                  <TextBlock x:Name="CompatBadgeText" Text="检测中" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource UiMutedBrush}" />
+                </Border>
+              </WrapPanel>
+            </StackPanel>
+            <Border Grid.Column="1" Padding="18,0,0,0" BorderThickness="1,0,0,0" BorderBrush="{StaticResource UiBorderBrush}">
+              <StackPanel>
+                <TextBlock x:Name="ChannelVersionLabel" Text="官方 Windows 版本" FontSize="12" Foreground="{StaticResource UiMutedBrush}" />
+                <TextBlock x:Name="ChannelVersionText" Text="—" Margin="0,6,0,0" Style="{StaticResource VersionNumber}" />
+                <TextBlock x:Name="UpdateAvailabilityText" Margin="0,4,0,0" FontSize="12" Visibility="Collapsed"
+                           Foreground="{StaticResource UiMutedBrush}" TextWrapping="Wrap" />
+              </StackPanel>
             </Border>
-          </StackPanel>
-          <TextBlock x:Name="CliPathText" Margin="0,6,0,0" FontSize="12" Foreground="{StaticResource UiMutedBrush}" TextWrapping="Wrap" />
+          </Grid>
+          <TextBlock x:Name="CliPathText" Margin="0,12,0,0" FontSize="12" Foreground="{StaticResource UiMutedBrush}" TextWrapping="Wrap" />
           <WrapPanel Margin="0,14,0,0">
             <Button x:Name="ProbeButton" Style="{StaticResource PrimaryButton}" Content="检测版本" Click="Probe_OnClick" />
             <Button x:Name="ChooseCliButton" Style="{StaticResource CommonButton}" Content="选择 agy.exe…" Click="ChooseCli_OnClick" />

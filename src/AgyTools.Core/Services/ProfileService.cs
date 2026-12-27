@@ -57,6 +57,7 @@ public sealed partial class ProfileService
     }
 
     public StateStore Store => _store;
+    public ICredentialSlot Slot => _slot;
 
     private string ProfileFilePath(string ident)
     {
@@ -712,10 +713,13 @@ public sealed partial class ProfileService
     }
 
     public async Task<(QueryObservation Observation, LoginProfilePayload Payload)> CaptureCurrentAsync(
-        string? expectedEmail = null, string? selectedCli = null, CancellationToken cancellationToken = default)
+        string? expectedEmail = null, string? selectedCli = null, CancellationToken cancellationToken = default, bool verifyIdentityOnly = false)
     {
         var before = _slot.Get() ?? throw new DomainException("backup_empty", "No saved AGY login.");
-        var obs = await _cli.QueryDefaultAsync(selectedCli ?? _store.ReadSnapshot().Preferences.SelectedCliPath, _store, cancellationToken);
+        var cliPath = selectedCli ?? _store.ReadSnapshot().Preferences.SelectedCliPath;
+        var obs = verifyIdentityOnly
+            ? await _cli.VerifyDefaultIdentityAsync(cliPath, _store, cancellationToken)
+            : await _cli.QueryDefaultAsync(cliPath, _store, cancellationToken);
         var email = Validation.NormalizeEmail(obs.Email);
         if (!string.IsNullOrWhiteSpace(expectedEmail) &&
             !email.Equals(Validation.NormalizeEmail(expectedEmail), StringComparison.OrdinalIgnoreCase))
@@ -958,7 +962,7 @@ public sealed partial class ProfileService
         if (!prev.Windows.Equals(_slot.Get()))
             throw new DomainException("backup_changed", "System credential readback mismatch during recovery.");
         var cliPath = selectedCli ?? _store.ReadSnapshot().Preferences.SelectedCliPath;
-        var obs = await _cli.QueryDefaultAsync(cliPath, _store, cancellationToken);
+        var obs = await _cli.VerifyDefaultIdentityAsync(cliPath, _store, cancellationToken);
         if (!obs.Email.Equals(prev.Email, StringComparison.OrdinalIgnoreCase))
             throw new DomainException("switch_unverified", "Restored credential did not verify as the previous account.");
 
@@ -1003,7 +1007,7 @@ public sealed partial class ProfileService
 
         if (source is not null)
         {
-            var (obsBefore, original) = await CaptureCurrentAsync(expected, cliPath, cancellationToken);
+            var (obsBefore, original) = await CaptureCurrentAsync(expected, cliPath, cancellationToken, verifyIdentityOnly: true);
             if (!source.Equals(original.Windows) && !IsSameAccountTokenRenewal(source, original.Windows))
                 throw new DomainException("backup_changed", "The original login changed.");
             source = original.Windows;
@@ -1060,7 +1064,7 @@ public sealed partial class ProfileService
         {
             if (!desired.Equals(_slot.Get()))
                 throw new DomainException("backup_changed", "The system login was changed concurrently.");
-            obs = await _cli.QueryDefaultAsync(cliPath, _store, cancellationToken);
+            obs = await _cli.VerifyDefaultIdentityAsync(cliPath, _store, cancellationToken);
             if (!obs.Email.Equals(target, StringComparison.OrdinalIgnoreCase))
                 throw new DomainException("switch_identity", "The new CLI returned a different identity.");
         }
@@ -1079,7 +1083,7 @@ public sealed partial class ProfileService
                 var restored = false;
                 try
                 {
-                    var check = await _cli.QueryDefaultAsync(cliPath, _store, CancellationToken.None);
+                    var check = await _cli.VerifyDefaultIdentityAsync(cliPath, _store, CancellationToken.None);
                     restored = check.Email.Equals(expected, StringComparison.OrdinalIgnoreCase);
                 }
                 catch { restored = false; }

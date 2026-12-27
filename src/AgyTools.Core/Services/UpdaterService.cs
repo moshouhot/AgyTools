@@ -1,28 +1,85 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using AgyTools.Core.Models;
 
 namespace AgyTools.Core.Services;
 
 public sealed record RunningProcessInfo(int Pid, string Name, string? Path);
+public sealed record AgyUpdateAvailability(string Status, string? LatestVersion = null);
 
 public sealed class UpdaterService
 {
+    // Published by the official AGY Windows installer (antigravity.google/cli/install.ps1).
+    private const string ManifestBaseUrl = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/";
+    private static readonly HttpClient DefaultReleaseClient = new()
+    {
+        Timeout = TimeSpan.FromSeconds(5),
+        MaxResponseContentBufferSize = 16 * 1024,
+    };
+
     private readonly StateStore _store;
     private readonly IAgyCliService _cli;
     private readonly SafeLogger _logger;
     private readonly Func<string?, List<RunningProcessInfo>> _processProvider;
+    private readonly HttpClient _releaseClient;
 
     public UpdaterService(
         StateStore store,
         IAgyCliService cli,
         SafeLogger logger,
-        Func<string?, List<RunningProcessInfo>>? processProvider = null)
+        Func<string?, List<RunningProcessInfo>>? processProvider = null,
+        HttpClient? releaseClient = null)
     {
         _store = store;
         _cli = cli;
         _logger = logger;
         _processProvider = processProvider ?? ListRunningAgyProcesses;
+        _releaseClient = releaseClient ?? DefaultReleaseClient;
+    }
+
+    public async Task<AgyUpdateAvailability> CheckAvailableUpdateAsync(string installedVersion, CancellationToken cancellationToken = default)
+    {
+        var platform = RuntimeInformation.OSArchitecture switch
+        {
+            Architecture.X64 => "windows_amd64",
+            Architecture.Arm64 => "windows_arm64",
+            _ => null,
+        };
+        // Build metadata does not affect comparison; prerelease versions are not compared to the stable channel.
+        if (platform is null || !TryParseReleaseVersion(installedVersion.Split('+', 2)[0], out var installed))
+            return new("unavailable");
+
+        try
+        {
+            var json = await _releaseClient.GetStringAsync(ManifestBaseUrl + platform + ".json", cancellationToken);
+            using var manifest = JsonDocument.Parse(json);
+            if (manifest.RootElement.ValueKind != JsonValueKind.Object ||
+                !manifest.RootElement.TryGetProperty("version", out var value) ||
+                value.ValueKind != JsonValueKind.String ||
+                !TryParseReleaseVersion(value.GetString(), out var latest))
+                return new("unavailable");
+
+            var order = latest.CompareTo(installed);
+            return new(order > 0 ? "update_available" : order == 0 ? "up_to_date" : "local_newer", latest.ToString());
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException ||
+                                   ex is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            return new("unavailable");
+        }
+    }
+
+    private static bool TryParseReleaseVersion(string? value, out Version version)
+    {
+        if (Version.TryParse(value, out var parsed) && parsed.Build >= 0 && parsed.Revision < 0)
+        {
+            version = parsed;
+            return true;
+        }
+        version = null!;
+        return false;
     }
 
     public static List<RunningProcessInfo> ListRunningAgyProcesses(string? targetExe = null)

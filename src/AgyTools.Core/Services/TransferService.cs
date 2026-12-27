@@ -38,7 +38,7 @@ public sealed class TransferService
             throw new DomainException("invalid_bundle", "Archive contains a path traversal entry.");
     }
 
-    private static List<(string Email, string Alias)> ParseCatalogJson(string raw)
+    private static List<(string Email, string Alias, string Note)> ParseCatalogJson(string raw)
     {
         JsonObject obj;
         try
@@ -56,14 +56,15 @@ public sealed class TransferService
             throw new DomainException("invalid_bundle", "Unsupported bundle catalog format.");
         }
 
-        var entries = new List<(string, string)>();
+        var entries = new List<(string, string, string)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var node in arr)
         {
             if (node is not JsonObject item) continue;
             var email = Validation.NormalizeEmail(item["email"]?.GetValue<string>());
             var alias = Validation.ValidateLabel(item["alias"]?.GetValue<string>());
-            if (seen.Add(email)) entries.Add((email, alias));
+            var note = Validation.SanitizeNote(item["note"]?.GetValue<string>());
+            if (seen.Add(email)) entries.Add((email, alias, note));
         }
         return entries;
     }
@@ -91,7 +92,12 @@ public sealed class TransferService
                 {
                     Format = AppConstants.CatalogFormat,
                     Version = AppConstants.CatalogVersion,
-                    Accounts = accounts.Select(a => new CatalogAccountItem { Email = a.Email, Alias = a.Alias }).ToList(),
+                    Accounts = accounts.Select(a => new CatalogAccountItem
+                    {
+                        Email = a.Email,
+                        Alias = a.Alias,
+                        Note = Validation.SanitizeNote(a.Note),
+                    }).ToList(),
                 };
                 WriteZipText(zip, "catalog.json", JsonSerializer.Serialize(catDoc, AtomicFiles.JsonIndented) + "\n");
 
@@ -253,6 +259,7 @@ public sealed class TransferService
     {
         [JsonPropertyName("email")] public string Email { get; set; } = string.Empty;
         [JsonPropertyName("alias")] public string Alias { get; set; } = string.Empty;
+        [JsonPropertyName("note")] public string Note { get; set; } = string.Empty;
     }
 
     private sealed class CatalogDocument

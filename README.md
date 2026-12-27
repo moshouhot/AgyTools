@@ -1,4 +1,4 @@
-# AGY 工具箱 · C# / .NET 10 / WPF v1.2.10（含 Python 参考版）
+# AGY 工具箱 · C# / .NET 10 / WPF v1.2.20（含 Python 参考版）
 
 ## 启动与使用（推荐：单文件 `AgyTools.exe`）
 
@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1
   - **清爽的 CodexTools 交互**：顶栏提供 **`刷新额度` / `＋ 登录新账号` / `导出` / `导入`**；卡片以邮箱为主标题、显示套餐与人话状态（`正常` / `已用尽` / `需验证`）、最多展示 6 组彩色进度条；点击 **`切换到此账号`** 一键直切（自动保全原账号与崩溃恢复事务）；移除账号同步清理档案与缓存。
   - **直接导出 / 导入账户**：`导出` 一键打包全部账号、原始登录 JSON 与额度缓存为 `.zip`；`导入` 支持 `.zip` 或多选 `.json`，默认覆盖更新同邮箱账号（不切换当前默认登录）。
   - **兼容性检查**：内置已验证 `agy 1.5.14 / 1.5.15`，遇到新版本时可一键完成只读兼容性检查并缓存。
-- **版本与更新**：切入自动检测本机 `agy.exe` 版本与兼容状态，提供官方发布说明链接、运行中 `agy.exe` 提醒（不强杀）与官方 `agy update`。
+- **版本与更新**：首次打开或点击「检测版本」，左侧显示当前版本，右侧等大显示官方 Windows 渠道版本；有新版时右侧标为「可更新版本」。暂时查不到渠道时仍显示本机版本。「立即更新」经确认后才调用官方 `agy update`；检测到运行中的 AGY 终端会提示手动退出。
 - **Telegram 通知**：与 CodexTools 一致的对话勾选界面——主界面为可搜索的「最近对话」勾选列表与顶部状态操作条（接入工作区 / 暂停 / 发送测试），Bot 凭据与工作区目录收在右上角「⚙ Telegram 设置」弹窗；`Stop` Hook 快速脱耦交接后台 worker、`unknown` 先落盘防重发。
 - **设置与托盘**：支持可选「开机自启」（默认关闭）、关闭最小化到托盘、额度归零/恢复托盘提醒、自动刷新周期与卡片排序；执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-csharp.ps1` 一键全量验收，`tools\publish.ps1` 自动替换根目录单文件 `AgyTools.exe`。
 
@@ -98,7 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1
 
 ## CLI
 
-CLI 与界面使用同一个本机账号库。版本页仅核对本机版本，Telegram 仍为预览。
+CLI 与界面使用同一个本机账号库。单文件 EXE 的 `update-status` 默认只读取本机；加 `--check-online` 可查询官方 Windows 渠道，并在 JSON 的 `online_update` 中报告检查结果。查询不会安装更新。
 
 ```powershell
 Set-Location -LiteralPath 'F:\Nextcloud\project\agy cli插件\AgyTools'
